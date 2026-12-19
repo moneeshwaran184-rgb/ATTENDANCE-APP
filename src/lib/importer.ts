@@ -32,7 +32,8 @@ const ID_HEADER_PATTERNS = [
 
 const NON_STUDENT_PATTERNS = [
   /^(class|section|batch|students?)?\s*(attendance|roll\s*call|class\s*list|student\s*list|students?\s*roster|roster|register)\b/i,
-  /\b(attendance\s*(sheet|list|register|record|report)|student\s*list|class\s*list)\b/i,
+  /\b(attendance\s*(sheet|list|register|record|report)|student\s*list|class\s*list|login\s+credentials)\b/i,
+  /\bstudents\s+who\b/i,
   /^(school|college|university|department|faculty|institute|academy|branch|semester|section|batch|course|subject|teacher|professor|instructor)\b/i,
   /^(student\s*name|full\s*name|name\s+roll|roll\s*no|register\s*no|s\.?\s*no\.?|sr\.?\s*no\.?|signature|remarks|present|absent|total|date|time)\b/i,
   /^page\s*\d+(\s*(of|\/)\s*\d+)?$/i,
@@ -240,9 +241,9 @@ export function detectColumnMapping(rows: string[][]): ColumnMapping {
       const val = (r[colIdx] ?? '').trim();
       if (!val) continue;
       nonEmpty++;
-      if (/^[A-Za-z][A-Za-z .'\-]+$/.test(val) && val.replace(/[^A-Za-z]/g, '').length >= 2) {
+      if (/^[\p{L}\p{M}][\p{L}\p{M} .'\u2019\-–]+$/u.test(val) && val.replace(/[^\p{L}]/gu, '').length >= 2) {
         alphaWords += val.includes(' ') ? 2 : 1;
-      } else if (/^\d{1,4}$/.test(val)) {
+      } else if (/^\d+$/.test(val)) {
         numericOnly++;
       } else if (/^[A-Za-z0-9\-/]{4,}$/.test(val) && /\d/.test(val)) {
         idLike++;
@@ -386,10 +387,12 @@ export function isLikelyNonStudentLine(line: string): boolean {
 }
 
 export function hasSuspiciousCharacters(name: string): boolean {
-  if (/[^A-Za-zÀ-ÖØ-öø-ÿ\s.'\-(),]/.test(name)) {
+  // Allow Unicode letters & combining marks (preserving non-English names exactly),
+  // spaces, periods, straight/curly apostrophes, hyphens/en-dashes, parentheses, and commas.
+  if (/[^\p{L}\p{M}\s.'\u2019\-–(),]/u.test(name)) {
     return true;
   }
-  // Broken single letters separated by spaces (OCR artifact like "J o h n")
+  // Broken single ASCII letters separated by spaces (OCR artifact like "J o h n")
   if (/\b[A-Za-z]\s+[A-Za-z]\s+[A-Za-z]\b/.test(name)) {
     return true;
   }
@@ -421,6 +424,47 @@ export function parseFreeformStudentLine(raw: string): {
   // Strip common bullet markers
   const unbulleted = trimmed.replace(/^[\u2022\u2023\u25E6\u2043\u2219•·*\-–—]+\s+/, '').trim();
 
+  // Structured numbered entry with explicit roll number + hyphen/dash + full student name:
+  //   "1. 0123456789 - Full Student Name"
+  //   "12) 0045612398 – Meera Nair"
+  //   "0123456789 - José García-López"
+  // Strips list position before the period/paren, keeps full roll number as a string
+  // (preserving leading zeroes), and keeps the complete Unicode name intact.
+  const listAndRollDash = unbulleted.match(/^\d{1,4}\s*[.)]\s+(\d{2,})\s*[-–—]\s*(.*)$/);
+  if (listAndRollDash) {
+    const roll = listAndRollDash[1].trim();
+    const studentName = listAndRollDash[2].trim();
+    return finalizeLine(studentName, roll, '', unbulleted, { skipHeadingCheck: true });
+  }
+
+  // Missing roll number after list position, e.g. "5. - Aarav Sharma"
+  const listMissingRoll = unbulleted.match(/^\d{1,4}\s*[.)]\s+[-–—]\s*(.+)$/);
+  if (listMissingRoll) {
+    const studentName = listMissingRoll[1].trim();
+    const result = finalizeLine(studentName, '', '', unbulleted, { skipHeadingCheck: true });
+    result.flaggedReasons.unshift('Missing roll number');
+    return result;
+  }
+
+  // Roll number (6+ digits, no list prefix) + hyphen/dash + full student name:
+  //   "0123456789 - Full Student Name"
+  const rollDashOnly = unbulleted.match(/^(\d{6,})\s*[-–—]\s*(.*)$/);
+  if (rollDashOnly) {
+    const roll = rollDashOnly[1].trim();
+    const studentName = rollDashOnly[2].trim();
+    return finalizeLine(studentName, roll, '', unbulleted, { skipHeadingCheck: true });
+  }
+
+  // List position + long numeric roll number (6+ digits) separated by space (no hyphen):
+  //   "1. 0123456789 Full Student Name"
+  const listAndLongRollSpace = unbulleted.match(/^\d{1,4}\s*[.)]\s+(\d{6,})\s+(.+)$/);
+  if (listAndLongRollSpace) {
+    const roll = listAndLongRollSpace[1].trim();
+    const studentName = listAndLongRollSpace[2].trim();
+    return finalizeLine(studentName, roll, '', unbulleted, { skipHeadingCheck: true });
+  }
+
+  // Long numeric roll number (6+ digits) with missing name after dash: "0123456789 -"
   if (isLikelyNonStudentLine(unbulleted)) {
     return {
       name: unbulleted,
@@ -499,7 +543,7 @@ function assignPartsHeuristic(parts: string[]): { name: string; rollNumber: stri
 
   const remaining: string[] = [];
   for (const part of parts) {
-    if (!rollNumber && /^\d{1,5}$/.test(part)) {
+    if (!rollNumber && /^\d+$/.test(part)) {
       rollNumber = part;
     } else if (!studentId && /^[A-Za-z0-9\-\/]{4,}$/.test(part) && /\d/.test(part) && !/\s/.test(part)) {
       studentId = part;
@@ -509,8 +553,8 @@ function assignPartsHeuristic(parts: string[]): { name: string; rollNumber: stri
   }
 
   if (remaining.length > 0) {
-    // Pick the longest alphabetic-looking part as name
-    remaining.sort((a, b) => b.replace(/[^A-Za-z]/g, '').length - a.replace(/[^A-Za-z]/g, '').length);
+    // Pick the longest alphabetic-looking part as name (Unicode-aware)
+    remaining.sort((a, b) => b.replace(/[^\p{L}]/gu, '').length - a.replace(/[^\p{L}]/gu, '').length);
     name = remaining[0];
   } else {
     name = parts[0] ?? '';
@@ -519,7 +563,13 @@ function assignPartsHeuristic(parts: string[]): { name: string; rollNumber: stri
   return { name, rollNumber, studentId };
 }
 
-function finalizeLine(name: string, rollNumber: string, studentId: string, raw: string) {
+function finalizeLine(
+  name: string,
+  rollNumber: string,
+  studentId: string,
+  raw: string,
+  options: { skipHeadingCheck?: boolean } = {},
+) {
   const flaggedReasons: string[] = [];
   if (!name) {
     flaggedReasons.push('Missing student name');
@@ -532,7 +582,7 @@ function finalizeLine(name: string, rollNumber: string, studentId: string, raw: 
     name,
     rollNumber,
     studentId,
-    wasHeading: isLikelyNonStudentLine(raw),
+    wasHeading: options.skipHeadingCheck ? false : isLikelyNonStudentLine(raw),
     flaggedReasons,
   };
 }
@@ -689,23 +739,43 @@ export function annotateDuplicates(
     }
   }
 
+  // Also track duplicate roll numbers across import rows and existing roster
+  const rollCounts = new Map<string, string[]>();
+  for (const row of rows) {
+    if (row.excluded) continue;
+    const rk = row.rollNumber.trim();
+    if (rk) {
+      const list = rollCounts.get(rk) ?? [];
+      list.push(row.tempId);
+      rollCounts.set(rk, list);
+    }
+  }
+
   return rows.map((row) => {
     if (row.excluded) {
       return { ...row, duplicateOf: [], duplicateType: null };
     }
     const nk = normalizeKey(row.name);
     const ik = normalizeKey(row.studentId);
+    const rk = row.rollNumber.trim();
     const nameMatches = nk ? (nameCounts.get(nk) ?? []).filter((id) => id !== row.tempId) : [];
     const idMatches = ik ? (idCounts.get(ik) ?? []).filter((id) => id !== row.tempId) : [];
+    const rollMatches = rk ? (rollCounts.get(rk) ?? []).filter((id) => id !== row.tempId) : [];
 
     let duplicateType: ImportRow['duplicateType'] = null;
-    if (nameMatches.length > 0 && idMatches.length > 0) duplicateType = 'both';
+    if (nameMatches.length > 0 && (idMatches.length > 0 || rollMatches.length > 0)) duplicateType = 'both';
     else if (nameMatches.length > 0) duplicateType = 'name';
-    else if (idMatches.length > 0) duplicateType = 'id';
+    else if (idMatches.length > 0 || rollMatches.length > 0) duplicateType = 'id';
+
+    const flaggedReasons = [...row.flaggedReasons];
+    if (rollMatches.length > 0 && !flaggedReasons.some((f) => /duplicate roll/i.test(f))) {
+      flaggedReasons.push('Duplicate roll number');
+    }
 
     return {
       ...row,
-      duplicateOf: Array.from(new Set([...nameMatches, ...idMatches])),
+      flaggedReasons,
+      duplicateOf: Array.from(new Set([...nameMatches, ...idMatches, ...rollMatches])),
       duplicateType,
       duplicateDecision: row.duplicateDecision ?? 'keep',
     };

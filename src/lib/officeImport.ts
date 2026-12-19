@@ -194,24 +194,90 @@ export function extractTablesFromHtml(html: string): string[][][] {
 }
 
 /**
- * Parse a Word .docx file completely locally on-device.
+ * Extract structured text lines (paragraphs and list items) from DOCX HTML in document order.
+ * - Splits soft line breaks (<br>) inside a paragraph into separate lines.
+ * - Skips blank paragraphs and explicit Word heading elements (<h1>..<h6>).
+ * - Preserves Unicode text and leading zeroes verbatim.
+ * - Never runs OCR.
+ */
+export function extractStructuredLinesFromDocxHtml(html: string): {
+  lines: string[];
+  blankParagraphsSkipped: number;
+  headingsSkipped: number;
+} {
+  if (typeof DOMParser === 'undefined') {
+    return { lines: [], blankParagraphsSkipped: 0, headingsSkipped: 0 };
+  }
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(html, 'text/html');
+  const lines: string[] = [];
+  let blankParagraphsSkipped = 0;
+  let headingsSkipped = 0;
+
+  const blocks = Array.from(doc.body.querySelectorAll('h1, h2, h3, h4, h5, h6, p, li'));
+  for (const el of blocks) {
+    // Skip nested <p> inside <li> so list entries are never duplicated
+    if (el.tagName === 'P' && el.closest('li')) continue;
+    // Skip content inside tables (handled separately by table extraction)
+    if (el.closest('table')) continue;
+
+    if (/^H[1-6]$/.test(el.tagName)) {
+      if ((el.textContent ?? '').trim()) headingsSkipped++;
+      else blankParagraphsSkipped++;
+      continue;
+    }
+
+    // Split <br> elements inside paragraphs into separate lines while preserving Unicode
+    const clone = el.cloneNode(true) as HTMLElement;
+    clone.querySelectorAll('br').forEach((br) => br.replaceWith('\n'));
+    const raw = clone.textContent ?? '';
+    const subLines = raw.split(/\r?\n/);
+
+    for (const sub of subLines) {
+      // Collapse horizontal whitespace only (preserving Unicode letters/combining marks)
+      const cleaned = sub.replace(/[\t \u00A0]+/g, ' ').trim();
+      if (!cleaned) {
+        blankParagraphsSkipped++;
+      } else {
+        lines.push(cleaned);
+      }
+    }
+  }
+
+  return { lines, blankParagraphsSkipped, headingsSkipped };
+}
+
+/**
+ * Parse a Word .docx file completely locally on-device (structured XML/HTML via mammoth; no OCR).
  * - If the document contains tables, merges compatible tables (or selects the largest roster table)
  *   and returns tabular data so the user can map columns.
- * - Otherwise extracts raw text lines and parses numbered/bulleted/plain student lists.
+ * - Otherwise extracts paragraphs and list items in document order, skips blank paragraphs & headings,
+ *   and parses numbered entries such as "1. 0123456789 - Full Student Name".
  */
 export async function parseDocxArrayBuffer(buffer: ArrayBuffer): Promise<DocxImportResult> {
   if (buffer.byteLength === 0) {
     throw new Error('This Word document is empty.');
   }
 
-  const mammoth = await import('mammoth');
+  const mammothMod = await import('mammoth');
+  const mammothApi = mammothMod.default ?? mammothMod;
+  const docxInput =
+    typeof globalThis !== 'undefined' &&
+    typeof (globalThis as { Buffer?: { from: (b: ArrayBuffer) => unknown } }).Buffer !== 'undefined'
+      ? ({
+          buffer: (globalThis as { Buffer: { from: (b: ArrayBuffer) => unknown } }).Buffer.from(
+            buffer,
+          ),
+        } as unknown as { arrayBuffer: ArrayBuffer })
+      : { arrayBuffer: buffer };
+
   let htmlResult: { value: string; messages: Array<{ message: string }> };
   let rawTextResult: { value: string };
 
   try {
     [htmlResult, rawTextResult] = await Promise.all([
-      mammoth.default.convertToHtml({ arrayBuffer: buffer }),
-      mammoth.default.extractRawText({ arrayBuffer: buffer }),
+      mammothApi.convertToHtml(docxInput),
+      mammothApi.extractRawText(docxInput),
     ]);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
@@ -267,8 +333,13 @@ export async function parseDocxArrayBuffer(buffer: ArrayBuffer): Promise<DocxImp
     };
   }
 
-  // Fallback: paragraph / list text extraction
-  const text = (rawTextResult.value ?? '').trim();
+  // Paragraph / list extraction from structured HTML (falls back to raw text only if DOMParser unavailable)
+  const structured = extractStructuredLinesFromDocxHtml(htmlResult.value);
+  const text =
+    structured.lines.length > 0
+      ? structured.lines.join('\n')
+      : (rawTextResult.value ?? '').trim();
+
   if (!text) {
     throw new Error(
       'No readable text or tables were found in this Word document. If it contains scanned images inside Word, export it as a PDF and use the PDF / Scanned OCR option.',
@@ -276,12 +347,17 @@ export async function parseDocxArrayBuffer(buffer: ArrayBuffer): Promise<DocxImp
   }
 
   const parsed = parsePlainTextRoster(text);
+  // Filter out excluded heading-only rows detected from paragraphs so only student entries
+  // (plus entries genuinely missing a field or duplicated) remain in the review list.
+  const studentRows = parsed.rows.filter(
+    (row) => !(row.excluded && row.flaggedReasons.some((f) => /heading/i.test(f))),
+  );
   return {
     mode: 'text',
     tablesFound: 0,
-    textRows: parsed.rows,
-    blankRowsRemoved: parsed.blankRowsRemoved,
-    headingsDetected: parsed.headingsDetected,
+    textRows: studentRows,
+    blankRowsRemoved: parsed.blankRowsRemoved + structured.blankParagraphsSkipped,
+    headingsDetected: parsed.headingsDetected + structured.headingsSkipped,
     warnings,
   };
 }
