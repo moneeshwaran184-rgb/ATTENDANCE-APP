@@ -3,6 +3,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Document, Packer, Paragraph, TextRun } from 'docx';
 import * as XLSX from 'xlsx';
+import { ExportAttendanceModal } from '../src/components/ExportAttendanceModal';
 import { ImportWizardModal } from '../src/components/ImportWizardModal';
 import { StartAttendanceModal } from '../src/components/StartAttendanceModal';
 import { ClassesScreen } from '../src/screens/ClassesScreen';
@@ -844,5 +845,80 @@ describe('UI updates verification', () => {
       rollNumber: '2026115040',
       studentId: '',
     });
+  });
+
+  it('renames Skip export to Cancel export, closes without creating a file, and keeps all export options and download button working', () => {
+    const cls: ClassGroup = {
+      id: 'cls_exp_ui',
+      name: 'CS 101',
+      description: '',
+      archived: false,
+      sortMode: 'original',
+      createdAt: '2026-04-01T00:00:00Z',
+      updatedAt: '2026-04-01T00:00:00Z',
+    };
+    const stu: Student = {
+      id: 'es1',
+      classId: cls.id,
+      name: 'Alex Rivera',
+      rollNumber: '01',
+      studentId: 'CS01',
+      orderIndex: 0,
+      createdAt: '',
+      updatedAt: '',
+    };
+    const session = {
+      ...setStudentMark(
+        createAttendanceSession(cls, [stu], {
+          subjectId: 'subj_math',
+          subject: 'Math',
+          dateStr: '2026-04-02',
+          timeStr: '09:00',
+        }),
+        'es1',
+        'present',
+      ),
+      status: 'confirmed' as const,
+      confirmedAt: '2026-04-02T09:30:00Z',
+    };
+    const snapshotBefore = JSON.stringify(session);
+    const onClose = vi.fn();
+    const onExported = vi.fn();
+    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click');
+
+    const m = mount(
+      <ExportAttendanceModal
+        open={true}
+        session={session}
+        onClose={onClose}
+        onExported={onExported}
+      />,
+    );
+    mountedRoots.push(m);
+
+    expect(m.container.textContent).not.toContain('Skip export');
+    const cancelBtn = Array.from(m.container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Cancel export'),
+    ) as HTMLButtonElement | undefined;
+    expect(cancelBtn).toBeDefined();
+
+    // All 5 export format radio buttons remain available and switch the Download label
+    const radios = m.container.querySelectorAll('button[role="radio"]');
+    expect(radios).toHaveLength(5);
+    expect(m.container.textContent).toContain('Download PDF');
+    act(() => {
+      (radios[4] as HTMLButtonElement).click();
+    });
+    expect(m.container.textContent).toContain('Download Plain text');
+
+    // Clicking Cancel export closes the dialog without exporting or mutating the session
+    act(() => {
+      cancelBtn!.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onExported).not.toHaveBeenCalled();
+    expect(anchorClickSpy).not.toHaveBeenCalled();
+    expect(JSON.stringify(session)).toBe(snapshotBefore);
+    anchorClickSpy.mockRestore();
   });
 });

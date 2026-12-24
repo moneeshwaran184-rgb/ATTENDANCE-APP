@@ -448,7 +448,7 @@ export const ExportAttendanceModal: React.FC<ExportAttendanceModalProps> = ({
             onClick={onClose}
             disabled={exporting}
           >
-            Skip export
+            Cancel export
           </button>
           <button
             type="button"
