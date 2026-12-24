@@ -321,6 +321,7 @@ describe('UI updates verification', () => {
 
     const select = m.container.querySelector('#start-subject-select') as HTMLSelectElement;
     expect(select.value).toBe(math.id);
+    expect(Array.from(select.options).map((o) => o.textContent)).not.toContain('No subject (General)');
 
     // Switch to English without typing
     act(() => {
@@ -348,6 +349,18 @@ describe('UI updates verification', () => {
       newBtn.click();
     });
     const input = m.container.querySelector('input[aria-label="New subject name"]') as HTMLInputElement;
+    // Entering a blank new subject when starting is blocked with an inline error
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(input, '   ');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      startBtn.click();
+    });
+    expect(m.container.textContent).toMatch(/enter a subject name/i);
+    expect(onCreateSubject).not.toHaveBeenCalled();
+
     act(() => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
       setter.call(input, 'Science');
@@ -406,6 +419,7 @@ describe('UI updates verification', () => {
     });
 
     const select = m.container.querySelector('#take-details-subject') as HTMLSelectElement;
+    expect(Array.from(select.options).map((o) => o.textContent)).not.toContain('No subject (General)');
     act(() => {
       const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!;
       setter.call(select, '__create_subject__');
@@ -576,7 +590,8 @@ describe('UI updates verification', () => {
       },
     ];
 
-    // Overview continues showing combined total
+    // Overview continues showing combined total, omits direct Take attendance on class cards, and card tap opens Subjects
+    const onOverviewOpenClass = vi.fn();
     const overviewMount = mount(
       <HomeScreen
         classes={[cls]}
@@ -584,10 +599,9 @@ describe('UI updates verification', () => {
         sessions={sessions}
         activeDraftSession={null}
         onRequestTakeAttendance={vi.fn()}
-        onRequestStartClass={vi.fn()}
         onContinueActiveSession={vi.fn()}
         onRequestDiscardActiveSession={vi.fn()}
-        onOpenClass={vi.fn()}
+        onOpenClass={onOverviewOpenClass}
         onOpenImportIntoClass={vi.fn()}
         onDeleteClass={vi.fn().mockResolvedValue(undefined)}
         onExportBackup={vi.fn().mockResolvedValue(undefined)}
@@ -597,10 +611,18 @@ describe('UI updates verification', () => {
     );
     mountedRoots.push(overviewMount);
     expect(overviewMount.container.textContent).toContain('2 attendance sessions');
+    const overviewClassCard = overviewMount.container.querySelector('.class-card') as HTMLElement;
+    expect(overviewClassCard).not.toBeNull();
+    expect(overviewClassCard.textContent).not.toContain('Take attendance');
+    const overviewTitleBtn = overviewClassCard.querySelector('.class-card-title-btn') as HTMLButtonElement;
+    act(() => {
+      overviewTitleBtn.click();
+    });
+    expect(onOverviewOpenClass).toHaveBeenCalledTimes(1);
+    expect(onOverviewOpenClass).toHaveBeenCalledWith(cls.id, false);
 
-    // Classes list omits combined session count ("2 confirmed sessions") and "Open roster" button
+    // Classes list omits combined session count ("2 confirmed sessions"), direct "Take attendance", and "Open roster" buttons
     const onOpenClass = vi.fn();
-    const onTakeAttendance = vi.fn();
     const onOpenImportIntoClass = vi.fn();
     const classesMount = mount(
       <ClassesScreen
@@ -608,7 +630,6 @@ describe('UI updates verification', () => {
         students={[stu]}
         sessions={sessions}
         onOpenClass={onOpenClass}
-        onTakeAttendance={onTakeAttendance}
         onOpenImport={vi.fn()}
         onOpenImportIntoClass={onOpenImportIntoClass}
         onCreateManualClass={vi.fn().mockResolvedValue(undefined)}
@@ -622,6 +643,7 @@ describe('UI updates verification', () => {
     expect(classesMount.container.textContent).toContain('1 student');
     expect(classesMount.container.textContent).not.toMatch(/confirmed session/i);
     expect(classesMount.container.textContent).not.toContain('Open roster');
+    expect(classesMount.container.textContent).not.toContain('Take attendance');
 
     // Tapping class name or card opens the class detail view (Subjects tab)
     const classTitleBtn = classesMount.container.querySelector('.class-card-title-btn') as HTMLButtonElement;
@@ -633,17 +655,12 @@ describe('UI updates verification', () => {
 
     // Tapping action buttons runs the action without also opening the class detail view
     onOpenClass.mockClear();
-    const takeBtn = Array.from(classesMount.container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Take attendance'),
-    )!;
     const addStuBtn = Array.from(classesMount.container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Add students'),
     )!;
     act(() => {
-      takeBtn.click();
       addStuBtn.click();
     });
-    expect(onTakeAttendance).toHaveBeenCalledWith(cls.id);
     expect(onOpenImportIntoClass).toHaveBeenCalledWith(cls);
     expect(onOpenClass).not.toHaveBeenCalled();
 

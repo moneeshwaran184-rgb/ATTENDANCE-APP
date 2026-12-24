@@ -123,19 +123,21 @@ export const StartAttendanceModal: React.FC<StartAttendanceModalProps> = ({
 
     if (selectedSubjectId === CREATE_SUBJECT_OPTION) {
       const clean = newSubjectName.trim().replace(/\s+/g, ' ');
-      if (clean) {
-        setCreatingSubject(true);
-        try {
-          const created = await onCreateSubject(cls.id, clean);
-          finalSubjectId = created.id;
-          finalSubjectName = created.name;
-        } catch (err) {
-          setSubjectError(err instanceof Error ? err.message : 'Could not create subject.');
-          setCreatingSubject(false);
-          return;
-        } finally {
-          setCreatingSubject(false);
-        }
+      if (!clean) {
+        setSubjectError('Please enter a subject name (e.g., Math or English) before starting attendance.');
+        return;
+      }
+      setCreatingSubject(true);
+      try {
+        const created = await onCreateSubject(cls.id, clean);
+        finalSubjectId = created.id;
+        finalSubjectName = created.name;
+      } catch (err) {
+        setSubjectError(err instanceof Error ? err.message : 'Could not create subject.');
+        setCreatingSubject(false);
+        return;
+      } finally {
+        setCreatingSubject(false);
       }
     } else if (selectedSubjectId) {
       const matched = subjects.find((s) => s.id === selectedSubjectId);
@@ -156,6 +158,11 @@ export const StartAttendanceModal: React.FC<StartAttendanceModalProps> = ({
           finalSubjectName = matched.name;
         }
       }
+    }
+
+    if (!finalSubjectName.trim()) {
+      setSubjectError('Please select or create a subject before starting attendance.');
+      return;
     }
 
     onStart({
@@ -233,7 +240,6 @@ export const StartAttendanceModal: React.FC<StartAttendanceModalProps> = ({
                     </option>
                   ))}
                   <option value={CREATE_SUBJECT_OPTION}>+ Create new subject…</option>
-                  <option value="">No subject (General)</option>
                 </select>
                 {selectedSubjectId !== CREATE_SUBJECT_OPTION && (
                   <button

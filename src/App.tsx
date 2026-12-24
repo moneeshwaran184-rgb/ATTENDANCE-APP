@@ -259,6 +259,12 @@ export const App: React.FC = () => {
     timeStr: string;
   }) => {
     if (!startTargetClassId) return;
+    if (!meta.subject.trim()) {
+      state.pushToast('Please select or create a subject before starting attendance.', {
+        tone: 'warning',
+      });
+      return;
+    }
     const cls = state.classes.find((c) => c.id === startTargetClassId);
     if (!cls) return;
     const clsStudents = state.students.filter((s) => s.classId === cls.id);
@@ -428,7 +434,6 @@ export const App: React.FC = () => {
             sessions={state.sessions}
             activeDraftSession={state.activeDraftSession}
             onRequestTakeAttendance={handleRequestClassChooser}
-            onRequestStartClass={(id) => handleRequestStartClass(id, false)}
             onContinueActiveSession={handleContinueActiveSession}
             onRequestDiscardActiveSession={() => setBlockModalOpen(true)}
             onOpenClass={(classId, removeMode) =>
@@ -448,7 +453,6 @@ export const App: React.FC = () => {
             onOpenClass={(classId, removeMode) =>
               navigateTo({ view: 'classDetail', classId, removeMode })
             }
-            onTakeAttendance={(id) => handleRequestStartClass(id, false)}
             onOpenImport={openImportForNewClass}
             onOpenImportIntoClass={openImportIntoClass}
             onCreateManualClass={async (name, desc) => {
@@ -573,7 +577,6 @@ export const App: React.FC = () => {
             sessions={state.sessions}
             activeDraftSession={state.activeDraftSession}
             onRequestTakeAttendance={handleRequestClassChooser}
-            onRequestStartClass={(id) => handleRequestStartClass(id, false)}
             onContinueActiveSession={handleContinueActiveSession}
             onRequestDiscardActiveSession={() => setBlockModalOpen(true)}
             onOpenClass={(classId, removeMode) =>
@@ -593,7 +596,15 @@ export const App: React.FC = () => {
         classes={state.classes}
         students={state.students}
         onClose={() => setChooserOpen(false)}
-        onSelectClass={(id) => handleRequestStartClass(id, true)}
+        onSelectClass={(id) => {
+          if (state.activeDraftSession) {
+            setChooserOpen(false);
+            setBlockModalOpen(true);
+            return;
+          }
+          setChooserOpen(false);
+          navigateTo({ view: 'classDetail', classId: id });
+        }}
         onOpenRoster={(classId) => navigateTo({ view: 'classDetail', classId })}
         onCreateImportClass={openImportForNewClass}
       />

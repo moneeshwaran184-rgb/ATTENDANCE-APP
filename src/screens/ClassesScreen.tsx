@@ -20,7 +20,6 @@ interface ClassesScreenProps {
   students: Student[];
   sessions: AttendanceSession[];
   onOpenClass: (classId: string, startInRemoveMode?: boolean) => void;
-  onTakeAttendance: (classId: string) => void;
   onOpenImport: () => void;
   onOpenImportIntoClass: (cls: ClassGroup) => void;
   onCreateManualClass: (name: string, description: string) => Promise<void>;
@@ -35,7 +34,6 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
   students,
   sessions,
   onOpenClass,
-  onTakeAttendance,
   onOpenImport,
   onOpenImportIntoClass,
   onCreateManualClass,
@@ -215,22 +213,6 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
                   className="class-card-actions"
                   onClick={(e) => e.stopPropagation()}
                 >
-                  {!cls.archived && rosterCount === 0 ? (
-                    <button type="button" className="btn btn-sm btn-outline" disabled>
-                      Take attendance
-                    </button>
-                  ) : !cls.archived ? (
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onTakeAttendance(cls.id);
-                      }}
-                    >
-                      Take attendance
-                    </button>
-                  ) : null}
                   <button
                     type="button"
                     className="btn btn-sm btn-secondary"

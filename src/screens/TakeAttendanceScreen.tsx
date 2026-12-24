@@ -228,7 +228,9 @@ export const TakeAttendanceScreen: React.FC<TakeAttendanceScreenProps> = ({
                           normalizeSubjectKey(localSession.subject),
                       )
                     : undefined);
-                setSelectedSubjectId(matched?.id ?? '');
+                setSelectedSubjectId(
+                  matched?.id ?? classSubjects[0]?.id ?? CREATE_SUBJECT_OPTION,
+                );
                 setNewSubjectName('');
                 setMetaSubjectError(null);
                 setSubject(localSession.subject);
@@ -413,6 +415,11 @@ export const TakeAttendanceScreen: React.FC<TakeAttendanceScreenProps> = ({
               nextSubjectId = localSession.subjectId;
             }
 
+            if (!nextSubjectName.trim()) {
+              setMetaSubjectError('Please select or create a subject.');
+              return;
+            }
+
             commitSessionUpdate(
               {
                 ...localSession,
@@ -456,7 +463,6 @@ export const TakeAttendanceScreen: React.FC<TakeAttendanceScreenProps> = ({
                 {onCreateSubject && (
                   <option value={CREATE_SUBJECT_OPTION}>+ Create new subject…</option>
                 )}
-                <option value="">No subject (General)</option>
               </select>
               {selectedSubjectId === CREATE_SUBJECT_OPTION && (
                 <input
@@ -479,14 +485,22 @@ export const TakeAttendanceScreen: React.FC<TakeAttendanceScreenProps> = ({
             </div>
           ) : (
             <label className="field">
-              <span className="field-label">Subject (optional)</span>
+              <span className="field-label">Subject</span>
               <input
                 type="text"
                 className="input"
                 placeholder="e.g., Operating Systems"
                 value={subject}
-                onChange={(e) => setSubject(e.target.value)}
+                onChange={(e) => {
+                  setSubject(e.target.value);
+                  setMetaSubjectError(null);
+                }}
               />
+              {metaSubjectError && (
+                <span className="text-sm" style={{ color: 'var(--color-absent)' }} role="alert">
+                  {metaSubjectError}
+                </span>
+              )}
             </label>
           )}
           <div className="form-grid">

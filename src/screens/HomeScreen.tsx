@@ -18,7 +18,6 @@ interface HomeScreenProps {
   sessions: AttendanceSession[];
   activeDraftSession: AttendanceSession | null;
   onRequestTakeAttendance: () => void;
-  onRequestStartClass: (classId: string) => void;
   onContinueActiveSession: (sessionId: string) => void;
   onRequestDiscardActiveSession: () => void;
   onOpenClass: (classId: string, startInRemoveMode?: boolean) => void;
@@ -35,7 +34,6 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   sessions,
   activeDraftSession,
   onRequestTakeAttendance,
-  onRequestStartClass,
   onContinueActiveSession,
   onRequestDiscardActiveSession,
   onOpenClass,
@@ -177,10 +175,25 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         ) : (
           <div className="card-grid">
             {classEntries.map(({ cls, hasStudents, confirmedSessionCount }) => (
-              <article key={cls.id} className="class-card">
+              <article
+                key={cls.id}
+                className="class-card class-card-clickable"
+                onClick={() => onOpenClass(cls.id, false)}
+              >
                 <div className="class-card-top">
-                  <div style={{ minWidth: 0 }}>
-                    <h4 className="class-card-title">{cls.name}</h4>
+                  <div className="class-card-main">
+                    <h4 className="class-card-title">
+                      <button
+                        type="button"
+                        className="class-card-title-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenClass(cls.id, false);
+                        }}
+                      >
+                        {cls.name}
+                      </button>
+                    </h4>
                     <p className="class-card-meta" style={{ fontSize: '0.94rem', marginTop: 6 }}>
                       {confirmedSessionCount === 0
                         ? '0 attendance sessions'
@@ -195,31 +208,27 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   {!hasStudents && <span className="chip warn">Needs students</span>}
                 </div>
 
-                <div className="class-card-actions">
-                  {hasStudents ? (
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      onClick={() => onRequestStartClass(cls.id)}
-                    >
-                      Take attendance
-                    </button>
-                  ) : (
-                    <button type="button" className="btn btn-sm btn-outline" disabled>
-                      Take attendance
-                    </button>
-                  )}
+                <div
+                  className="class-card-actions"
+                  onClick={(e) => e.stopPropagation()}
+                >
                   <button
                     type="button"
                     className="btn btn-sm btn-outline"
-                    onClick={() => onOpenClass(cls.id, false)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenClass(cls.id, false);
+                    }}
                   >
                     Open class
                   </button>
                   <button
                     type="button"
                     className="btn btn-sm btn-secondary"
-                    onClick={() => onOpenImportIntoClass(cls)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenImportIntoClass(cls);
+                    }}
                   >
                     <Upload size={14} /> Add students
                   </button>
@@ -227,14 +236,20 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                     type="button"
                     className="btn btn-sm btn-outline"
                     disabled={!hasStudents}
-                    onClick={() => onOpenClass(cls.id, true)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenClass(cls.id, true);
+                    }}
                   >
                     <UserMinus size={14} /> Remove students
                   </button>
                   <button
                     type="button"
                     className="btn btn-sm btn-danger-outline"
-                    onClick={() => setPendingDelete(cls)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPendingDelete(cls);
+                    }}
                   >
                     <Trash2 size={14} /> Delete class
                   </button>
