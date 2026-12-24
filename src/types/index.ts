@@ -27,12 +27,19 @@ export interface StudentSnapshot {
   orderIndex: number;
 }
 
+export interface ClassSubject {
+  id: string;
+  name: string;
+  createdAt: string;
+}
+
 export interface ClassGroup {
   id: string;
   name: string;
   description: string;
   archived: boolean;
   sortMode: RosterSortMode;
+  subjects?: ClassSubject[];
   createdAt: string;
   updatedAt: string;
 }
@@ -41,6 +48,7 @@ export interface AttendanceSession {
   id: string;
   classId: string;
   classNameSnapshot: string;
+  subjectId?: string;
   subject: string;
   notes: string;
   /** Local date string YYYY-MM-DD */

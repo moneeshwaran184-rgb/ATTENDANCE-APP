@@ -73,7 +73,7 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
         <div>
           <h2 className="page-title">Classes</h2>
           <p className="page-subtitle">
-            Organize rosters, import from CSV, Excel, Word (.docx), text, or scanned PDFs, and launch attendance.
+            Organize rosters, import from CSV, Excel, Word (.docx), or text, and launch attendance.
           </p>
         </div>
         <div className="flex-row flex-wrap">
@@ -140,7 +140,7 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
           <p className="text-muted" style={{ margin: 0, maxWidth: 420 }}>
             {showArchived
               ? 'Archiving hides old classes without ever deleting their attendance history.'
-              : 'Import a CSV, Excel, Word (.docx), text file, scanned PDF, or enter names manually.'}
+              : 'Import a CSV, Excel, Word (.docx), or text file, or enter names manually.'}
           </p>
           {!showArchived && !query && (
             <div className="flex-row flex-wrap" style={{ justifyContent: 'center' }}>
@@ -159,11 +159,26 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
             );
             const last = clsSessions[0];
             return (
-              <article key={cls.id} className="class-card">
+              <article
+                key={cls.id}
+                className="class-card class-card-clickable"
+                onClick={() => onOpenClass(cls.id, false)}
+              >
                 <div className="class-card-top">
-                  <div style={{ minWidth: 0 }}>
+                  <div className="class-card-main">
                     <div className="flex-row flex-wrap" style={{ gap: 6, marginBottom: 2 }}>
-                      <h3 className="class-card-title">{cls.name}</h3>
+                      <h3 className="class-card-title">
+                        <button
+                          type="button"
+                          className="class-card-title-btn"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenClass(cls.id, false);
+                          }}
+                        >
+                          {cls.name}
+                        </button>
+                      </h3>
                       {rosterCount === 0 && !cls.archived && (
                         <span className="chip warn" style={{ fontSize: '0.72rem', padding: '2px 8px' }}>
                           Roster needed
@@ -171,17 +186,22 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
                       )}
                     </div>
                     <p className="class-card-meta">
-                      {rosterCount} student{rosterCount === 1 ? '' : 's'} • {clsSessions.length}{' '}
-                      confirmed session{clsSessions.length === 1 ? '' : 's'}
+                      {rosterCount} student{rosterCount === 1 ? '' : 's'}
                     </p>
                     {cls.description && <p className="class-card-meta">{cls.description}</p>}
+                    <p className="text-sm text-muted" style={{ margin: '8px 0 0' }}>
+                      {last
+                        ? `Last confirmed: ${formatReadableDate(last.dateStr)}`
+                        : 'No confirmed attendance yet'}
+                    </p>
                   </div>
                   <button
                     type="button"
                     className="icon-btn"
                     title="Rename class"
                     aria-label={`Rename ${cls.name}`}
-                    onClick={() => {
+                    onClick={(e) => {
+                      e.stopPropagation();
                       setEditing(cls);
                       setEditName(cls.name);
                       setEditDesc(cls.description);
@@ -191,13 +211,10 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
                   </button>
                 </div>
 
-                <div className="text-sm text-muted">
-                  {last
-                    ? `Last confirmed: ${formatReadableDate(last.dateStr)}`
-                    : 'No confirmed attendance yet'}
-                </div>
-
-                <div className="class-card-actions">
+                <div
+                  className="class-card-actions"
+                  onClick={(e) => e.stopPropagation()}
+                >
                   {!cls.archived && rosterCount === 0 ? (
                     <button type="button" className="btn btn-sm btn-outline" disabled>
                       Take attendance
@@ -206,22 +223,21 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
                     <button
                       type="button"
                       className="btn btn-sm btn-primary"
-                      onClick={() => onTakeAttendance(cls.id)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onTakeAttendance(cls.id);
+                      }}
                     >
                       Take attendance
                     </button>
                   ) : null}
                   <button
                     type="button"
-                    className="btn btn-sm btn-outline"
-                    onClick={() => onOpenClass(cls.id, false)}
-                  >
-                    Open roster
-                  </button>
-                  <button
-                    type="button"
                     className="btn btn-sm btn-secondary"
-                    onClick={() => onOpenImportIntoClass(cls)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenImportIntoClass(cls);
+                    }}
                   >
                     <Upload size={14} /> Add students
                   </button>
@@ -229,14 +245,20 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
                     type="button"
                     className="btn btn-sm btn-outline"
                     disabled={rosterCount === 0}
-                    onClick={() => onOpenClass(cls.id, true)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenClass(cls.id, true);
+                    }}
                   >
                     <UserMinus size={14} /> Remove students
                   </button>
                   <button
                     type="button"
                     className="btn btn-sm btn-danger-outline"
-                    onClick={() => setPendingDelete(cls)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPendingDelete(cls);
+                    }}
                   >
                     <Trash2 size={14} /> Delete class
                   </button>
@@ -245,7 +267,10 @@ export const ClassesScreen: React.FC<ClassesScreenProps> = ({
                     className="icon-btn"
                     title={cls.archived ? 'Restore class' : 'Archive class'}
                     aria-label={cls.archived ? `Restore ${cls.name}` : `Archive ${cls.name}`}
-                    onClick={() => void onArchiveClass(cls.id, !cls.archived)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void onArchiveClass(cls.id, !cls.archived);
+                    }}
                   >
                     {cls.archived ? <ArchiveRestore size={18} /> : <Archive size={18} />}
                   </button>

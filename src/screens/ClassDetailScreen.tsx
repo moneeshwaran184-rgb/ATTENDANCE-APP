@@ -7,8 +7,10 @@ import {
   ArrowLeft,
   ArrowUp,
   BarChart3,
+  BookOpen,
   Download,
   Edit3,
+  History,
   Play,
   Plus,
   Search,
@@ -16,14 +18,19 @@ import {
   Upload,
   Users,
 } from 'lucide-react';
-import type { AttendanceSession, ClassGroup, RosterSortMode, Student } from '../types';
+import type { AttendanceSession, ClassGroup, ClassSubject, RosterSortMode, Student } from '../types';
 import {
+  UNASSIGNED_SUBJECT_ID,
   computeClassSummary,
+  countUnassignedConfirmedSessions,
   exportRosterToCsv,
+  getClassSubjects,
+  normalizeSubjectKey,
+  sessionMatchesSubject,
   sortStudents,
   triggerTextDownload,
 } from '../lib/attendance';
-import { createId, sanitizeFilenameSegment } from '../lib/id';
+import { createId, formatReadableDate, sanitizeFilenameSegment } from '../lib/id';
 import { normalizeKey } from '../lib/importer';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { DeleteClassDialog } from '../components/DeleteClassDialog';
@@ -34,7 +41,9 @@ interface ClassDetailScreenProps {
   sessions: AttendanceSession[];
   initialRemoveMode?: boolean;
   onBack: () => void;
-  onTakeAttendance: (classId: string) => void;
+  onTakeAttendance: (classId: string, subjectId?: string) => void;
+  onOpenSubjectHistory: (classId: string, subjectId: string) => void;
+  onCreateSubject: (classId: string, name: string) => Promise<ClassSubject>;
   onOpenImportIntoClass: (cls: ClassGroup) => void;
   onChangeSortMode: (classId: string, mode: RosterSortMode) => void;
   onSaveStudent: (student: Student) => Promise<void>;
@@ -55,6 +64,8 @@ export const ClassDetailScreen: React.FC<ClassDetailScreenProps> = ({
   initialRemoveMode = false,
   onBack,
   onTakeAttendance,
+  onOpenSubjectHistory,
+  onCreateSubject,
   onOpenImportIntoClass,
   onChangeSortMode,
   onSaveStudent,
@@ -67,10 +78,18 @@ export const ClassDetailScreen: React.FC<ClassDetailScreenProps> = ({
   onExportBackup,
   onNotify,
 }) => {
-  const [view, setView] = useState<'roster' | 'summary'>('roster');
+  const [view, setView] = useState<'roster' | 'subjects' | 'summary'>(
+    initialRemoveMode ? 'roster' : 'subjects',
+  );
   const [search, setSearch] = useState('');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
+  const [summarySubjectFilter, setSummarySubjectFilter] = useState('all');
+
+  // Create named subjects for this shared roster
+  const [newSubjectName, setNewSubjectName] = useState('');
+  const [subjectError, setSubjectError] = useState<string | null>(null);
+  const [creatingSubject, setCreatingSubject] = useState(false);
 
   // Progressive rendering limit for very large classes on budget phones
   const [visibleLimit, setVisibleLimit] = useState(100);
@@ -110,14 +129,61 @@ export const ClassDetailScreen: React.FC<ClassDetailScreenProps> = ({
     );
   }, [ordered, search]);
 
+  const resolvedSubjects = useMemo(
+    () => getClassSubjects(cls, sessions),
+    [cls, sessions],
+  );
+
+  const unassignedCount = useMemo(
+    () => countUnassignedConfirmedSessions(sessions, cls.id),
+    [sessions, cls.id],
+  );
+
+  const classConfirmedSessions = useMemo(
+    () =>
+      sessions
+        .filter((s) => s.classId === cls.id && s.status === 'confirmed')
+        .sort((a, b) => b.timestampIso.localeCompare(a.timestampIso)),
+    [sessions, cls.id],
+  );
+
   const summary = useMemo(
     () =>
       computeClassSummary(students, sessions, cls.id, {
         from: fromDate || undefined,
         to: toDate || undefined,
+        subjectFilterId: summarySubjectFilter,
+        subjects: resolvedSubjects,
       }),
-    [students, sessions, cls.id, fromDate, toDate],
+    [students, sessions, cls.id, fromDate, toDate, summarySubjectFilter, resolvedSubjects],
   );
+
+  const handleCreateSubject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = newSubjectName.trim().replace(/\s+/g, ' ');
+    if (!clean) {
+      setSubjectError('Please enter a subject name (e.g., Math or English).');
+      return;
+    }
+    const existing = resolvedSubjects.find(
+      (s) => !s.isLegacy && normalizeSubjectKey(s.name) === normalizeSubjectKey(clean),
+    );
+    if (existing) {
+      setSubjectError(`"${existing.name}" already exists for this class.`);
+      return;
+    }
+    setSubjectError(null);
+    setCreatingSubject(true);
+    try {
+      const created = await onCreateSubject(cls.id, clean);
+      setNewSubjectName('');
+      onNotify(`Created subject "${created.name}".`);
+    } catch (err) {
+      setSubjectError(err instanceof Error ? err.message : 'Could not create subject.');
+    } finally {
+      setCreatingSubject(false);
+    }
+  };
 
   const openAddStudent = () => {
     setEditingStudent(null);
@@ -294,13 +360,20 @@ export const ClassDetailScreen: React.FC<ClassDetailScreenProps> = ({
         </div>
       </div>
 
-      <div className="tabs" style={{ maxWidth: 420 }}>
+      <div className="tabs" style={{ maxWidth: 580 }}>
         <button
           type="button"
           className={`tab-btn ${view === 'roster' ? 'active' : ''}`}
           onClick={() => setView('roster')}
         >
           <Users size={16} /> Roster ({students.length})
+        </button>
+        <button
+          type="button"
+          className={`tab-btn ${view === 'subjects' ? 'active' : ''}`}
+          onClick={() => setView('subjects')}
+        >
+          <BookOpen size={16} /> Subjects ({resolvedSubjects.length})
         </button>
         <button
           type="button"
@@ -313,6 +386,20 @@ export const ClassDetailScreen: React.FC<ClassDetailScreenProps> = ({
 
       {view === 'roster' ? (
         <>
+          {students.length > 0 && resolvedSubjects.length === 0 && (
+            <div className="card-tonal flex-between flex-wrap" style={{ gap: 10 }}>
+              <div className="text-sm">
+                <strong>Organize by subject:</strong> Create named subjects like <em>Math</em> or <em>English</em> so each subject keeps its own separate attendance history using this same roster.
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                onClick={() => setView('subjects')}
+              >
+                <BookOpen size={15} /> Create subjects
+              </button>
+            </div>
+          )}
           <div className="toolbar">
             <div className="search-box">
               <Search size={18} />
@@ -422,7 +509,7 @@ export const ClassDetailScreen: React.FC<ClassDetailScreenProps> = ({
                 {search ? 'No students match your search' : 'No students in this class yet'}
               </h3>
               <p className="text-muted" style={{ margin: 0, maxWidth: 400 }}>
-                Add students one by one or import a CSV, text file, or scanned PDF roster.
+                Add students one by one or import a CSV, Excel, Word (.docx), or text file roster.
               </p>
               <div className="flex-row flex-wrap">
                 <button type="button" className="btn btn-primary" onClick={() => onOpenImportIntoClass(cls)}>
@@ -542,9 +629,153 @@ export const ClassDetailScreen: React.FC<ClassDetailScreenProps> = ({
             </button>
           </div>
         </>
+      ) : view === 'subjects' ? (
+        <div className="stack-md">
+          <div className="card stack-sm">
+            <div>
+              <h3 className="section-title" style={{ margin: '0 0 4px' }}>
+                <BookOpen size={18} /> Add a subject
+              </h3>
+              <p className="text-sm text-muted" style={{ margin: 0 }}>
+                All subjects share <strong>{cls.name}</strong>&rsquo;s roster ({students.length}{' '}
+                student{students.length === 1 ? '' : 's'}). Each subject keeps its own separate attendance history.
+              </p>
+            </div>
+
+            <form className="subject-create-inline" onSubmit={(e) => void handleCreateSubject(e)}>
+              <input
+                type="text"
+                className="input"
+                placeholder="e.g., Math, English"
+                aria-label="Subject name"
+                value={newSubjectName}
+                onChange={(e) => {
+                  setNewSubjectName(e.target.value);
+                  setSubjectError(null);
+                }}
+              />
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={creatingSubject}
+              >
+                <Plus size={17} /> Add subject
+              </button>
+            </form>
+
+            {subjectError && (
+              <span className="text-sm" style={{ color: 'var(--color-absent)' }} role="alert">
+                {subjectError}
+              </span>
+            )}
+          </div>
+
+          {resolvedSubjects.length === 0 && unassignedCount === 0 ? (
+            <div className="empty-state">
+              <div className="empty-icon">
+                <BookOpen size={28} />
+              </div>
+              <h3 style={{ margin: 0 }}>No subjects yet</h3>
+              <p className="text-muted" style={{ margin: 0, maxWidth: 420 }}>
+                Add named subjects such as &ldquo;Math&rdquo; and &ldquo;English&rdquo; above. You can then start attendance for any subject and view its history separately.
+              </p>
+            </div>
+          ) : (
+            <div className="list-stack">
+              {resolvedSubjects.map((sub) => {
+                const subSessions = classConfirmedSessions.filter((s) =>
+                  sessionMatchesSubject(s, sub.id, resolvedSubjects),
+                );
+                const latest = subSessions[0];
+                return (
+                  <div key={sub.id} className="subject-card">
+                    <div className="subject-card-main">
+                      <div className="subject-card-header">
+                        <p className="subject-card-title">{sub.name}</p>
+                        {sub.isLegacy && (
+                          <span className="chip" style={{ fontSize: '0.7rem', padding: '2px 8px' }}>
+                            From saved history
+                          </span>
+                        )}
+                      </div>
+                      <p className="subject-card-meta">
+                        {subSessions.length === 0
+                          ? '0 attendance sessions'
+                          : `${subSessions.length} attendance session${subSessions.length === 1 ? '' : 's'}`}
+                        {latest ? ` • Last: ${formatReadableDate(latest.dateStr)}` : ''}
+                      </p>
+                    </div>
+                    <div className="subject-card-actions">
+                      {!cls.archived && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          disabled={students.length === 0}
+                          onClick={() => onTakeAttendance(cls.id, sub.id)}
+                        >
+                          <Play size={15} /> Take attendance
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-outline"
+                        onClick={() => onOpenSubjectHistory(cls.id, sub.id)}
+                      >
+                        <History size={15} /> View history
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {unassignedCount > 0 && (
+                <div className="subject-card">
+                  <div className="subject-card-main">
+                    <div className="subject-card-header">
+                      <p className="subject-card-title">Unassigned (General)</p>
+                      <span className="chip warn" style={{ fontSize: '0.7rem', padding: '2px 8px' }}>
+                        Earlier sessions
+                      </span>
+                    </div>
+                    <p className="subject-card-meta">
+                      {unassignedCount} saved session{unassignedCount === 1 ? '' : 's'} without a subject assignment. Preserved safely — open a session to assign a subject if you wish.
+                    </p>
+                  </div>
+                  <div className="subject-card-actions">
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-outline"
+                      onClick={() => onOpenSubjectHistory(cls.id, UNASSIGNED_SUBJECT_ID)}
+                    >
+                      <History size={15} /> View history
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       ) : (
         <div className="stack-md">
-          <div className="form-grid" style={{ maxWidth: 460 }}>
+          <div className="form-grid" style={{ maxWidth: 680 }}>
+            <label className="field">
+              <span className="field-label">Subject</span>
+              <select
+                className="select"
+                value={summarySubjectFilter}
+                onChange={(e) => setSummarySubjectFilter(e.target.value)}
+              >
+                <option value="all">All subjects</option>
+                {resolvedSubjects.map((sub) => (
+                  <option key={sub.id} value={sub.id}>
+                    {sub.name}
+                  </option>
+                ))}
+                {unassignedCount > 0 && (
+                  <option value={UNASSIGNED_SUBJECT_ID}>Unassigned (General)</option>
+                )}
+              </select>
+            </label>
             <label className="field">
               <span className="field-label">From date</span>
               <input

@@ -342,7 +342,7 @@ export async function parseDocxArrayBuffer(buffer: ArrayBuffer): Promise<DocxImp
 
   if (!text) {
     throw new Error(
-      'No readable text or tables were found in this Word document. If it contains scanned images inside Word, export it as a PDF and use the PDF / Scanned OCR option.',
+      'No readable text or tables were found in this Word document. Please use a .docx file with selectable text or tables, a CSV/Excel file, or enter names manually.',
     );
   }
 

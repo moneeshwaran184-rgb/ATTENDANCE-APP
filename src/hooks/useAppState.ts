@@ -3,6 +3,7 @@ import type {
   AppSettings,
   AttendanceSession,
   ClassGroup,
+  ClassSubject,
   RosterSortMode,
   Student,
   ToastMessage,
@@ -30,7 +31,7 @@ import {
   saveSettings,
   updateActiveDraftIfCurrent,
 } from '../db/storage';
-import { getActiveDraftSession, triggerTextDownload } from '../lib/attendance';
+import { getActiveDraftSession, normalizeSubjectKey, triggerTextDownload } from '../lib/attendance';
 import { createId, getLocalDateStr } from '../lib/id';
 import type { BackupPayload } from '../types';
 
@@ -213,6 +214,45 @@ export function useAppState() {
       await updateClass({ ...target, sortMode });
     },
     [classes, updateClass],
+  );
+
+  const createSubject = useCallback(
+    async (classId: string, rawName: string): Promise<ClassSubject> => {
+      const name = rawName.trim().replace(/\s+/g, ' ');
+      if (!name) {
+        throw new Error('Please enter a subject name.');
+      }
+      const target = classes.find((c) => c.id === classId);
+      if (!target) {
+        throw new Error('Class not found.');
+      }
+      const existingList = target.subjects ?? [];
+      const key = normalizeSubjectKey(name);
+      const duplicate = existingList.find((s) => normalizeSubjectKey(s.name) === key);
+      if (duplicate) {
+        return duplicate;
+      }
+      const nowIso = new Date().toISOString();
+      const created: ClassSubject = {
+        id: createId('subj'),
+        name,
+        createdAt: nowIso,
+      };
+      const updatedClass: ClassGroup = {
+        ...target,
+        subjects: [...existingList, created],
+        updatedAt: nowIso,
+      };
+      await putClass(updatedClass);
+      setClasses((prev) =>
+        prev
+          .map((c) => (c.id === updatedClass.id ? updatedClass : c))
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+      );
+      notifyOtherTabs();
+      return created;
+    },
+    [classes, notifyOtherTabs],
   );
 
   const archiveClass = useCallback(
@@ -484,6 +524,7 @@ export function useAppState() {
     createClass,
     updateClass,
     setClassSortMode,
+    createSubject,
     archiveClass,
     removeClass,
     addStudentsBulk,

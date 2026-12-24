@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -9,47 +9,34 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { AttendanceMark, AttendanceSession } from '../types';
+import type { AttendanceMark, AttendanceSession, ClassSubject } from '../types';
 import {
   getSessionStats,
   markRemainingAs,
+  normalizeSubjectKey,
   setStudentMark,
   stepIndex,
+  type ResolvedSubject,
 } from '../lib/attendance';
 import { combineLocalDateTimeToIso, formatReadableDate, formatReadableTime } from '../lib/id';
 import { useAttendanceShortcuts } from '../hooks/useKeyboardShortcuts';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 
+const CREATE_SUBJECT_OPTION = '__create_subject__';
+
 interface TakeAttendanceScreenProps {
   session: AttendanceSession;
+  classSubjects?: ResolvedSubject[];
+  onCreateSubject?: (classId: string, name: string) => Promise<ClassSubject>;
   onUpdateSession: (next: AttendanceSession) => void;
   onDiscardSession: () => void;
   onProceedToReview: (session: AttendanceSession) => void;
 }
 
-interface JumpDotProps {
-  index: number;
-  name: string;
-  mark?: AttendanceMark;
-  isCurrent: boolean;
-  onJump: (index: number) => void;
-}
-
-/** Memoized dot so marking one student only updates the affected dots, not an entire 100+ list. */
-const JumpDot = memo<JumpDotProps>(({ index, name, mark, isCurrent, onJump }) => (
-  <button
-    type="button"
-    className={`jump-dot ${mark ?? ''} ${isCurrent ? 'current' : ''}`}
-    title={`${index + 1}. ${name}${mark ? ` (${mark})` : ' (unmarked)'}`}
-    onClick={() => onJump(index)}
-  >
-    {index + 1}
-  </button>
-));
-JumpDot.displayName = 'JumpDot';
-
 export const TakeAttendanceScreen: React.FC<TakeAttendanceScreenProps> = ({
   session,
+  classSubjects = [],
+  onCreateSubject,
   onUpdateSession,
   onDiscardSession,
   onProceedToReview,
@@ -112,6 +99,9 @@ export const TakeAttendanceScreen: React.FC<TakeAttendanceScreenProps> = ({
   const [metaOpen, setMetaOpen] = useState(false);
   const [incompleteOpen, setIncompleteOpen] = useState(false);
 
+  const [selectedSubjectId, setSelectedSubjectId] = useState('');
+  const [newSubjectName, setNewSubjectName] = useState('');
+  const [metaSubjectError, setMetaSubjectError] = useState<string | null>(null);
   const [subject, setSubject] = useState(localSession.subject);
   const [notes, setNotes] = useState(localSession.notes);
   const [dateStr, setDateStr] = useState(localSession.dateStr);
@@ -185,17 +175,6 @@ export const TakeAttendanceScreen: React.FC<TakeAttendanceScreenProps> = ({
     [student, localSession, safeIndex, total, commitSessionUpdate, onProceedToReview],
   );
 
-  const handleJump = useCallback(
-    (idx: number) => {
-      commitSessionUpdate({
-        ...localSession,
-        currentIndex: idx,
-        updatedAt: new Date().toISOString(),
-      });
-    },
-    [localSession, commitSessionUpdate],
-  );
-
   useAttendanceShortcuts({
     enabled: !metaOpen && !incompleteOpen && total > 0,
     onPrev: goPrev,
@@ -238,6 +217,20 @@ export const TakeAttendanceScreen: React.FC<TakeAttendanceScreenProps> = ({
               type="button"
               className="btn btn-sm btn-outline"
               onClick={() => {
+                const matched =
+                  (localSession.subjectId
+                    ? classSubjects.find((s) => s.id === localSession.subjectId)
+                    : undefined) ??
+                  (localSession.subject.trim()
+                    ? classSubjects.find(
+                        (s) =>
+                          normalizeSubjectKey(s.name) ===
+                          normalizeSubjectKey(localSession.subject),
+                      )
+                    : undefined);
+                setSelectedSubjectId(matched?.id ?? '');
+                setNewSubjectName('');
+                setMetaSubjectError(null);
                 setSubject(localSession.subject);
                 setNotes(localSession.notes);
                 setDateStr(localSession.dateStr);
@@ -322,20 +315,6 @@ export const TakeAttendanceScreen: React.FC<TakeAttendanceScreenProps> = ({
         </div>
       </section>
 
-      {/* Memoized quick jump dots */}
-      <div className="jump-strip" aria-label="Jump to student number">
-        {localSession.rosterSnapshot.map((s, idx) => (
-          <JumpDot
-            key={s.id}
-            index={idx}
-            name={s.name}
-            mark={localSession.marks[s.id]}
-            isCurrent={idx === safeIndex}
-            onJump={handleJump}
-          />
-        ))}
-      </div>
-
       {/* Thumb-reachable bottom controls */}
       <div className="take-decision-dock">
         <div className="decision-grid">
@@ -400,35 +379,116 @@ export const TakeAttendanceScreen: React.FC<TakeAttendanceScreenProps> = ({
         confirmLabel="Save details"
         onClose={() => setMetaOpen(false)}
         onConfirm={() => {
-          commitSessionUpdate(
-            {
-              ...localSession,
-              subject: subject.trim(),
-              notes: notes.trim(),
-              dateStr: dateStr || localSession.dateStr,
-              timeStr: timeStr || localSession.timeStr,
-              timestampIso: combineLocalDateTimeToIso(
-                dateStr || localSession.dateStr,
-                timeStr || localSession.timeStr,
-              ),
-              updatedAt: new Date().toISOString(),
-            },
-            true,
-          );
-          setMetaOpen(false);
+          void (async () => {
+            let nextSubjectId: string | undefined;
+            let nextSubjectName = '';
+
+            if (classSubjects.length > 0 || onCreateSubject) {
+              if (selectedSubjectId === CREATE_SUBJECT_OPTION) {
+                const clean = newSubjectName.trim().replace(/\s+/g, ' ');
+                if (!clean) {
+                  setMetaSubjectError('Please enter a subject name (e.g., Math or English).');
+                  return;
+                }
+                if (onCreateSubject) {
+                  const created = await onCreateSubject(localSession.classId, clean);
+                  nextSubjectId = created.id;
+                  nextSubjectName = created.name;
+                }
+              } else if (selectedSubjectId) {
+                const matched = classSubjects.find((s) => s.id === selectedSubjectId);
+                if (matched) {
+                  if (matched.isLegacy && onCreateSubject) {
+                    const promoted = await onCreateSubject(localSession.classId, matched.name);
+                    nextSubjectId = promoted.id;
+                    nextSubjectName = promoted.name;
+                  } else {
+                    nextSubjectId = matched.isLegacy ? undefined : matched.id;
+                    nextSubjectName = matched.name;
+                  }
+                }
+              }
+            } else {
+              nextSubjectName = subject.trim();
+              nextSubjectId = localSession.subjectId;
+            }
+
+            commitSessionUpdate(
+              {
+                ...localSession,
+                subjectId: nextSubjectId,
+                subject: nextSubjectName,
+                notes: notes.trim(),
+                dateStr: dateStr || localSession.dateStr,
+                timeStr: timeStr || localSession.timeStr,
+                timestampIso: combineLocalDateTimeToIso(
+                  dateStr || localSession.dateStr,
+                  timeStr || localSession.timeStr,
+                ),
+                updatedAt: new Date().toISOString(),
+              },
+              true,
+            );
+            setMetaOpen(false);
+          })();
         }}
       >
         <div className="stack-sm">
-          <label className="field">
-            <span className="field-label">Subject (optional)</span>
-            <input
-              type="text"
-              className="input"
-              placeholder="e.g., Operating Systems"
-              value={subject}
-              onChange={(e) => setSubject(e.target.value)}
-            />
-          </label>
+          {classSubjects.length > 0 || onCreateSubject ? (
+            <div className="field">
+              <label className="field-label" htmlFor="take-details-subject">
+                Subject
+              </label>
+              <select
+                id="take-details-subject"
+                className="select"
+                value={selectedSubjectId}
+                onChange={(e) => {
+                  setSelectedSubjectId(e.target.value);
+                  setMetaSubjectError(null);
+                }}
+              >
+                {classSubjects.map((sub) => (
+                  <option key={sub.id} value={sub.id}>
+                    {sub.name}
+                  </option>
+                ))}
+                {onCreateSubject && (
+                  <option value={CREATE_SUBJECT_OPTION}>+ Create new subject…</option>
+                )}
+                <option value="">No subject (General)</option>
+              </select>
+              {selectedSubjectId === CREATE_SUBJECT_OPTION && (
+                <input
+                  type="text"
+                  className="input"
+                  aria-label="New subject name"
+                  placeholder="e.g., Math, English"
+                  value={newSubjectName}
+                  onChange={(e) => {
+                    setNewSubjectName(e.target.value);
+                    setMetaSubjectError(null);
+                  }}
+                />
+              )}
+              {metaSubjectError && (
+                <span className="text-sm" style={{ color: 'var(--color-absent)' }} role="alert">
+                  {metaSubjectError}
+                </span>
+              )}
+            </div>
+          ) : (
+            <label className="field">
+              <span className="field-label">Subject (optional)</span>
+              <input
+                type="text"
+                className="input"
+                placeholder="e.g., Operating Systems"
+                value={subject}
+                onChange={(e) => setSubject(e.target.value)}
+              />
+            </label>
+          )}
           <div className="form-grid">
             <label className="field">
               <span className="field-label">Date</span>

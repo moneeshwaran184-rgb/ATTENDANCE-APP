@@ -2,12 +2,132 @@ import type {
   AttendanceMark,
   AttendanceSession,
   ClassGroup,
+  ClassSubject,
   RosterSortMode,
   Student,
   StudentSnapshot,
 } from '../types';
 import { createId, getLocalDateStr, getLocalTimeStr, combineLocalDateTimeToIso } from './id';
 import { saveGeneratedText } from './fileSave';
+
+export const UNASSIGNED_SUBJECT_ID = '__unassigned__';
+
+export interface ResolvedSubject extends ClassSubject {
+  /** True when derived from an existing saved session that predates stored class subjects. */
+  isLegacy?: boolean;
+}
+
+export function normalizeSubjectKey(name: string): string {
+  return name.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+/**
+ * Return a class's stored subjects plus any distinct non-empty subjects found on
+ * existing saved sessions for that class, without modifying or overwriting sessions.
+ */
+export function getClassSubjects(
+  cls: ClassGroup,
+  sessions: AttendanceSession[],
+): ResolvedSubject[] {
+  const result: ResolvedSubject[] = [];
+  const seenIds = new Set<string>();
+  const seenKeys = new Set<string>();
+
+  for (const sub of cls.subjects ?? []) {
+    const cleanName = sub.name.trim();
+    if (!cleanName || seenIds.has(sub.id)) continue;
+    const key = normalizeSubjectKey(cleanName);
+    seenIds.add(sub.id);
+    seenKeys.add(key);
+    result.push({ ...sub, name: cleanName, isLegacy: false });
+  }
+
+  for (const sess of sessions) {
+    if (sess.classId !== cls.id) continue;
+    const cleanName = sess.subject.trim();
+    if (!cleanName) continue;
+    if (sess.subjectId && seenIds.has(sess.subjectId)) continue;
+    const key = normalizeSubjectKey(cleanName);
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    result.push({
+      id: `legacy:${key}`,
+      name: cleanName,
+      createdAt: sess.createdAt,
+      isLegacy: true,
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Check whether an attendance session belongs to the selected subject filter.
+ * Guarantees strict isolation between distinct subjects (e.g., Math vs. English).
+ */
+export function sessionMatchesSubject(
+  session: AttendanceSession,
+  subjectFilterId: string,
+  subjects: ResolvedSubject[],
+): boolean {
+  if (subjectFilterId === 'all') return true;
+  if (subjectFilterId === UNASSIGNED_SUBJECT_ID) {
+    return !session.subjectId && !session.subject.trim();
+  }
+  const target = subjects.find((s) => s.id === subjectFilterId);
+  if (!target) {
+    return session.subjectId === subjectFilterId;
+  }
+  if (target.isLegacy) {
+    return (
+      !session.subjectId &&
+      normalizeSubjectKey(session.subject) === normalizeSubjectKey(target.name)
+    );
+  }
+  if (session.subjectId) {
+    return session.subjectId === target.id;
+  }
+  return normalizeSubjectKey(session.subject) === normalizeSubjectKey(target.name);
+}
+
+export function countUnassignedConfirmedSessions(
+  sessions: AttendanceSession[],
+  classId: string,
+): number {
+  return sessions.filter(
+    (s) =>
+      s.classId === classId &&
+      s.status === 'confirmed' &&
+      !s.subjectId &&
+      !s.subject.trim(),
+  ).length;
+}
+
+export function getMostRecentSubjectId(
+  cls: ClassGroup,
+  sessions: AttendanceSession[],
+): string | null {
+  const subjects = getClassSubjects(cls, sessions);
+  if (subjects.length === 0) return null;
+
+  const classSessions = sessions
+    .filter((s) => s.classId === cls.id)
+    .sort((a, b) => b.timestampIso.localeCompare(a.timestampIso));
+
+  for (const sess of classSessions) {
+    if (sess.subjectId) {
+      const matched = subjects.find((sub) => sub.id === sess.subjectId);
+      if (matched) return matched.id;
+    }
+    const key = normalizeSubjectKey(sess.subject);
+    if (key) {
+      const matched = subjects.find((sub) => normalizeSubjectKey(sub.name) === key);
+      if (matched) return matched.id;
+    }
+  }
+
+  return subjects[0].id;
+}
 
 /**
  * Sort students by original imported order, name, or roll number.
@@ -40,7 +160,13 @@ export function sortStudents<T extends { name: string; rollNumber: string; order
 export function createAttendanceSession(
   classGroup: ClassGroup,
   students: Student[],
-  options: { subject?: string; notes?: string; dateStr?: string; timeStr?: string } = {},
+  options: {
+    subjectId?: string;
+    subject?: string;
+    notes?: string;
+    dateStr?: string;
+    timeStr?: string;
+  } = {},
 ): AttendanceSession {
   const ordered = sortStudents(students, 'original');
   const snapshot: StudentSnapshot[] = ordered.map((s, idx) => ({
@@ -56,11 +182,13 @@ export function createAttendanceSession(
   const timeStr = options.timeStr ?? getLocalTimeStr(now);
   const iso = combineLocalDateTimeToIso(dateStr, timeStr);
   const nowIso = now.toISOString();
+  const cleanSubjectId = options.subjectId?.trim() || undefined;
 
   return {
     id: createId('sess'),
     classId: classGroup.id,
     classNameSnapshot: classGroup.name,
+    ...(cleanSubjectId ? { subjectId: cleanSubjectId } : {}),
     subject: options.subject?.trim() ?? '',
     notes: options.notes?.trim() ?? '',
     dateStr,
@@ -178,16 +306,26 @@ export function computeClassSummary(
   students: Student[],
   sessions: AttendanceSession[],
   classId: string,
-  dateRange?: { from?: string; to?: string },
+  dateRange?: {
+    from?: string;
+    to?: string;
+    subjectFilterId?: string;
+    subjects?: ResolvedSubject[];
+  },
 ): {
   confirmedSessionsCount: number;
   averageAttendance: number | null;
   rows: StudentAttendanceSummary[];
 } {
+  const subjectFilterId = dateRange?.subjectFilterId ?? 'all';
+  const subjects = dateRange?.subjects ?? [];
   const relevant = sessions.filter((s) => {
     if (s.classId !== classId || s.status !== 'confirmed') return false;
     if (dateRange?.from && s.dateStr < dateRange.from) return false;
     if (dateRange?.to && s.dateStr > dateRange.to) return false;
+    if (subjectFilterId !== 'all' && !sessionMatchesSubject(s, subjectFilterId, subjects)) {
+      return false;
+    }
     return true;
   });
 

@@ -1,20 +1,25 @@
 import React, { Suspense, lazy, useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  BookOpen,
   Calendar,
   Check,
   Download,
   Trash2,
   X,
 } from 'lucide-react';
-import type { AttendanceSession } from '../types';
+import type { AttendanceSession, ClassSubject } from '../types';
 import {
   exportSessionToCsv,
   getSessionStats,
+  normalizeSubjectKey,
   triggerTextDownload,
+  type ResolvedSubject,
 } from '../lib/attendance';
 import { formatReadableDate, formatReadableTime, sanitizeFilenameSegment } from '../lib/id';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+
+const CREATE_SUBJECT_OPTION = '__create_subject__';
 
 const ExportAttendanceModal = lazy(() =>
   import('../components/ExportAttendanceModal').then((m) => ({
@@ -24,6 +29,8 @@ const ExportAttendanceModal = lazy(() =>
 
 interface SessionDetailScreenProps {
   session: AttendanceSession;
+  classSubjects?: ResolvedSubject[];
+  onCreateSubject?: (classId: string, name: string) => Promise<ClassSubject>;
   onBack: () => void;
   onUpdateSession: (next: AttendanceSession) => Promise<void>;
   onDeleteSession: (sessionId: string) => Promise<void>;
@@ -33,6 +40,8 @@ interface SessionDetailScreenProps {
 
 export const SessionDetailScreen: React.FC<SessionDetailScreenProps> = ({
   session,
+  classSubjects = [],
+  onCreateSubject,
   onBack,
   onUpdateSession,
   onDeleteSession,
@@ -42,6 +51,10 @@ export const SessionDetailScreen: React.FC<SessionDetailScreenProps> = ({
   const [tab, setTab] = useState<'absent' | 'present' | 'all'>('absent');
   const [pdfOpen, setPdfOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [assignOpen, setAssignOpen] = useState(false);
+  const [selectedSubjectId, setSelectedSubjectId] = useState('');
+  const [newSubjectName, setNewSubjectName] = useState('');
+  const [assignError, setAssignError] = useState<string | null>(null);
 
   const stats = useMemo(() => getSessionStats(session), [session]);
 
@@ -73,13 +86,38 @@ export const SessionDetailScreen: React.FC<SessionDetailScreenProps> = ({
           </button>
           <h2 className="page-title">{session.classNameSnapshot}</h2>
           <p className="page-subtitle">
-            {session.subject || 'General Attendance'} •{' '}
+            {session.subject || 'Unassigned (General)'} •{' '}
             <Calendar size={14} style={{ verticalAlign: -2, marginRight: 3 }} />
             {formatReadableDate(session.dateStr)} at {formatReadableTime(session.timeStr)}
           </p>
         </div>
 
         <div className="flex-row flex-wrap">
+          {onCreateSubject && (
+            <button
+              type="button"
+              className="btn btn-outline"
+              onClick={() => {
+                const matched =
+                  (session.subjectId
+                    ? classSubjects.find((s) => s.id === session.subjectId)
+                    : undefined) ??
+                  (session.subject.trim()
+                    ? classSubjects.find(
+                        (s) =>
+                          normalizeSubjectKey(s.name) ===
+                          normalizeSubjectKey(session.subject),
+                      )
+                    : undefined);
+                setSelectedSubjectId(matched?.id ?? (classSubjects.length > 0 ? classSubjects[0].id : CREATE_SUBJECT_OPTION));
+                setNewSubjectName('');
+                setAssignError(null);
+                setAssignOpen(true);
+              }}
+            >
+              <BookOpen size={17} /> {session.subject.trim() ? 'Change subject' : 'Assign subject'}
+            </button>
+          )}
           <button type="button" className="btn btn-primary" onClick={() => setPdfOpen(true)}>
             <Download size={17} /> Export attendance
           </button>
@@ -216,6 +254,100 @@ export const SessionDetailScreen: React.FC<SessionDetailScreenProps> = ({
           />
         </Suspense>
       )}
+
+      <ConfirmDialog
+        open={assignOpen}
+        title={session.subject.trim() ? 'Change session subject' : 'Assign subject to session'}
+        description="Assigning a subject organizes this saved session under that subject's history. Attendance marks, dates, and the frozen student snapshot remain untouched."
+        confirmLabel="Save subject"
+        onClose={() => setAssignOpen(false)}
+        onConfirm={() => {
+          void (async () => {
+            setAssignError(null);
+            let nextSubjectId: string | undefined;
+            let nextSubjectName = '';
+
+            if (selectedSubjectId === CREATE_SUBJECT_OPTION) {
+              const clean = newSubjectName.trim().replace(/\s+/g, ' ');
+              if (!clean) {
+                setAssignError('Please enter a subject name.');
+                return;
+              }
+              if (onCreateSubject) {
+                const created = await onCreateSubject(session.classId, clean);
+                nextSubjectId = created.id;
+                nextSubjectName = created.name;
+              }
+            } else if (selectedSubjectId) {
+              const matched = classSubjects.find((s) => s.id === selectedSubjectId);
+              if (matched) {
+                if (matched.isLegacy && onCreateSubject) {
+                  const promoted = await onCreateSubject(session.classId, matched.name);
+                  nextSubjectId = promoted.id;
+                  nextSubjectName = promoted.name;
+                } else {
+                  nextSubjectId = matched.isLegacy ? undefined : matched.id;
+                  nextSubjectName = matched.name;
+                }
+              }
+            }
+
+            await onUpdateSession({
+              ...session,
+              subjectId: nextSubjectId,
+              subject: nextSubjectName,
+              updatedAt: new Date().toISOString(),
+            });
+            setAssignOpen(false);
+            onNotify(
+              nextSubjectName
+                ? `Session assigned to "${nextSubjectName}".`
+                : 'Session set to Unassigned (General).',
+            );
+          })();
+        }}
+      >
+        <div className="stack-sm">
+          <label className="field">
+            <span className="field-label">Subject</span>
+            <select
+              className="select"
+              value={selectedSubjectId}
+              onChange={(e) => {
+                setSelectedSubjectId(e.target.value);
+                setAssignError(null);
+              }}
+            >
+              {classSubjects.map((sub) => (
+                <option key={sub.id} value={sub.id}>
+                  {sub.name}
+                </option>
+              ))}
+              {onCreateSubject && (
+                <option value={CREATE_SUBJECT_OPTION}>+ Create new subject…</option>
+              )}
+              <option value="">Unassigned (General)</option>
+            </select>
+          </label>
+          {selectedSubjectId === CREATE_SUBJECT_OPTION && (
+            <input
+              type="text"
+              className="input"
+              placeholder="e.g., Math, English"
+              value={newSubjectName}
+              onChange={(e) => {
+                setNewSubjectName(e.target.value);
+                setAssignError(null);
+              }}
+            />
+          )}
+          {assignError && (
+            <span className="text-sm" style={{ color: 'var(--color-absent)' }} role="alert">
+              {assignError}
+            </span>
+          )}
+        </div>
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={deleteOpen}

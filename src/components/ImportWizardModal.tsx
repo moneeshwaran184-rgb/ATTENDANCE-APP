@@ -4,13 +4,10 @@ import {
   ArrowDown,
   ArrowUp,
   CheckCircle2,
-  ClipboardPaste,
   FileSpreadsheet,
   FileText,
-  Keyboard,
   Merge,
   Plus,
-  ScanText,
   ShieldCheck,
   Split,
   Trash2,
@@ -31,7 +28,6 @@ import {
   parsePlainTextRoster,
   suggestClassNameFromFilename,
 } from '../lib/importer';
-import { processPdfLocally, type PdfImportProgress } from '../lib/pdfImport';
 import {
   matrixToParsedTable,
   parseDocxArrayBuffer,
@@ -39,8 +35,64 @@ import {
   type ExcelImportResult,
 } from '../lib/officeImport';
 import { createId } from '../lib/id';
+import { useBackHandler } from '../lib/backNavigation';
 
-type SourceKind = 'spreadsheet' | 'doc' | 'pdf' | 'paste' | 'type';
+type SourceKind = 'csv' | 'excel' | 'docx' | 'txt' | 'paste' | 'type';
+
+interface ImportProgressState {
+  message: string;
+  percent: number;
+}
+
+interface FileFormatConfig {
+  label: string;
+  accept: string;
+  buttonLabel: string;
+  heading: string;
+  description: string;
+  icon: 'spreadsheet' | 'doc';
+}
+
+const FILE_FORMAT_CONFIG: Record<Exclude<SourceKind, 'paste' | 'type'>, FileFormatConfig> = {
+  csv: {
+    label: 'CSV / TSV (.csv, .tsv)',
+    accept: '.csv,.tsv,text/csv,text/comma-separated-values,text/tab-separated-values,text/plain',
+    buttonLabel: 'Choose CSV / TSV file',
+    heading: 'Select a CSV or TSV file',
+    description:
+      'Auto-detects headings, removes blank rows, and lets you map Student Name, Roll Number, and Student ID columns.',
+    icon: 'spreadsheet',
+  },
+  excel: {
+    label: 'Excel / OpenDocument (.xlsx, .xls, .ods)',
+    accept:
+      '.xlsx,.xls,.ods,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,application/vnd.oasis.opendocument.spreadsheet',
+    buttonLabel: 'Choose spreadsheet file',
+    heading: 'Select an Excel or ODS file',
+    description:
+      'Supports multi-sheet workbooks and columns like Student Name, Roll Number, Register Number, and Student ID.',
+    icon: 'spreadsheet',
+  },
+  docx: {
+    label: 'Word document (.docx)',
+    accept:
+      '.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    buttonLabel: 'Choose Word (.docx) file',
+    heading: 'Select a Word (.docx) file',
+    description:
+      'Parsed locally as structured document text or tables (no OCR). Supports tables, numbered/bulleted lists, and "roll, name" lines.',
+    icon: 'doc',
+  },
+  txt: {
+    label: 'Plain text (.txt)',
+    accept: '.txt,text/plain',
+    buttonLabel: 'Choose text (.txt) file',
+    heading: 'Select a plain text (.txt) file',
+    description:
+      'Supports numbered or bulleted lists, one name per line, tab-separated rows, or "roll, name".',
+    icon: 'doc',
+  },
+};
 
 interface TypedStudentEntry {
   tempId: string;
@@ -69,7 +121,7 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
   onClose,
   onSaveRoster,
 }) => {
-  const [sourceKind, setSourceKind] = useState<SourceKind>('spreadsheet');
+  const [sourceKind, setSourceKind] = useState<SourceKind>('csv');
   const [step, setStep] = useState<'source' | 'processing' | 'review'>('source');
 
   const [className, setClassName] = useState(existingClass?.name ?? '');
@@ -81,7 +133,6 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
     { tempId: createId('typ'), name: '', rollNumber: '', studentId: '' },
     { tempId: createId('typ'), name: '', rollNumber: '', studentId: '' },
   ]);
-  const [forceOcr, setForceOcr] = useState(false);
 
   const [excelState, setExcelState] = useState<ExcelImportResult | null>(null);
   const [tableData, setTableData] = useState<ParsedTableResult | null>(null);
@@ -97,9 +148,6 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
     sourceLabel: string;
     blankRowsRemoved: number;
     headingsDetected: number;
-    pagesProcessed?: number;
-    pagesWithEmbeddedText?: number;
-    pagesOcred?: number;
     warnings: string[];
   }>({
     sourceLabel: '',
@@ -108,13 +156,31 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
     warnings: [],
   });
 
-  const [progress, setProgress] = useState<PdfImportProgress | null>(null);
+  const [progress, setProgress] = useState<ImportProgressState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [onlyFlagged, setOnlyFlagged] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useBackHandler(open, () => {
+    if (step === 'processing') {
+      abortRef.current?.abort();
+      return true;
+    }
+    if (step === 'review') {
+      abortRef.current?.abort();
+      setError(null);
+      setProgress(null);
+      setExcelState(null);
+      setStep('source');
+      return true;
+    }
+    abortRef.current?.abort();
+    onClose();
+    return true;
+  });
 
   const reannotated = useMemo(() => {
     const existingSlim = existingStudents.map((s) => ({
@@ -183,7 +249,15 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
       // Legacy binary .doc check
       if (lowerName.endsWith('.doc') && !lowerName.endsWith('.docx')) {
         setError(
-          'Legacy binary .doc files are not supported directly in the browser. Please re-save the document as .docx, .pdf, or .csv and try again.',
+          'Legacy binary .doc files are not supported directly in the browser. Please re-save the document as .docx or .csv and try again.',
+        );
+        return;
+      }
+
+      // Block PDF roster imports through all file-selection entry points
+      if (lowerName.endsWith('.pdf') || file.type === 'application/pdf') {
+        setError(
+          'PDF roster import is no longer supported. Please use a CSV, Excel (.xlsx, .xls, .ods), Word (.docx), plain text (.txt) file, or enter names manually.',
         );
         return;
       }
@@ -194,13 +268,10 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
         lowerName.endsWith('.xls') ||
         lowerName.endsWith('.ods')
       ) {
-        setSourceKind('spreadsheet');
+        setSourceKind('excel');
         setStep('processing');
         setProgress({
-          stage: 'loading',
           message: 'Reading spreadsheet locally on your device…',
-          currentPage: 0,
-          totalPages: 0,
           percent: 35,
         });
         await new Promise((resolve) => setTimeout(resolve, 0));
@@ -221,13 +292,10 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
 
       // Word .docx documents (tables OR paragraphs/lists)
       if (lowerName.endsWith('.docx')) {
-        setSourceKind('doc');
+        setSourceKind('docx');
         setStep('processing');
         setProgress({
-          stage: 'loading',
           message: 'Reading Word document locally on your device…',
-          currentPage: 0,
-          totalPages: 0,
           percent: 35,
         });
         await new Promise((resolve) => setTimeout(resolve, 0));
@@ -256,48 +324,19 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
         return;
       }
 
-      // PDF (embedded text OR scanned on-device OCR)
-      if (sourceKind === 'pdf' || lowerName.endsWith('.pdf')) {
-        setSourceKind('pdf');
-        setStep('processing');
-        const controller = new AbortController();
-        abortRef.current = controller;
-
-        const result = await processPdfLocally(file, {
-          forceOcr,
-          signal: controller.signal,
-          onProgress: setProgress,
-        });
-
-        setTableData(null);
-        setRows(result.rows);
-        setStatsMeta({
-          sourceLabel: file.name,
-          blankRowsRemoved: result.blankRowsRemoved,
-          headingsDetected: result.headingsDetected,
-          pagesProcessed: result.pagesProcessed,
-          pagesWithEmbeddedText: result.pagesWithEmbeddedText,
-          pagesOcred: result.pagesOcred,
-          warnings: result.warnings,
-        });
-        setStep('review');
-
-        if (result.rows.filter((r) => !r.excluded).length === 0) {
-          setError(
-            'No student names could be automatically detected in this PDF. You can retry with Forced OCR, try another file, or paste names manually.',
-          );
-        }
-        return;
-      }
-
       const rawText = await file.text();
       if (!rawText.trim()) {
         setError('This file is empty. Please pick a file containing student names.');
         return;
       }
 
-      if (sourceKind === 'spreadsheet' || lowerName.endsWith('.csv') || lowerName.endsWith('.tsv')) {
-        setSourceKind('spreadsheet');
+      if (
+        sourceKind === 'csv' ||
+        sourceKind === 'excel' ||
+        lowerName.endsWith('.csv') ||
+        lowerName.endsWith('.tsv')
+      ) {
+        setSourceKind('csv');
         const parsed = parseCsvToTable(rawText);
         setTableData(parsed);
         applyTableMapping(parsed, parsed.detectedMapping);
@@ -309,7 +348,7 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
         });
         setStep('review');
       } else {
-        setSourceKind('doc');
+        setSourceKind('txt');
         const parsed = parsePlainTextRoster(rawText);
         setTableData(null);
         setRows(parsed.rows);
@@ -324,7 +363,7 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
     } catch (err: unknown) {
       if (err instanceof Error && err.name === 'AbortError') {
         setStep('source');
-        setError('PDF processing was canceled. Temporary page images were discarded.');
+        setError('Roster import was canceled.');
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
@@ -526,9 +565,12 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
     ? reannotated.filter((r) => r.flaggedReasons.length > 0 || Boolean(r.duplicateType))
     : reannotated;
 
+  const activeFileFormat =
+    sourceKind !== 'paste' && sourceKind !== 'type' ? FILE_FORMAT_CONFIG[sourceKind] : null;
+
   return (
     <div
-      className="modal-backdrop"
+      className="modal-backdrop import-modal-backdrop"
       role="dialog"
       aria-modal="true"
       aria-labelledby="import-wizard-title"
@@ -536,7 +578,7 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
         if (e.target === e.currentTarget && step !== 'processing') handleClose();
       }}
     >
-      <div className="modal-panel wide">
+      <div className="modal-panel wide import-modal-panel">
         <div className="modal-header">
           <div className="flex-row">
             <Upload size={20} />
@@ -554,7 +596,7 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
           </button>
         </div>
 
-        <div className="modal-body">
+        <div className="modal-body import-modal-body">
           {error && (
             <div className="banner error" role="alert">
               <AlertTriangle size={18} />
@@ -590,103 +632,37 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
 
           {step === 'source' && (
             <>
-              <div className="import-choice-grid" role="radiogroup" aria-label="Roster source">
-                <div className="import-choice-column">
-                  <p className="import-choice-heading">Import a file</p>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={sourceKind === 'spreadsheet'}
-                    className={`import-choice-card ${sourceKind === 'spreadsheet' ? 'active' : ''}`}
-                    onClick={() => {
-                      setSourceKind('spreadsheet');
-                      setError(null);
-                    }}
-                  >
-                    <FileSpreadsheet size={20} style={{ flexShrink: 0 }} />
-                    <span className="import-choice-text">
-                      <span className="import-choice-title">CSV / Excel</span>
-                      <span className="import-choice-sub">.csv, .tsv, .xlsx, .xls, .ods</span>
-                    </span>
-                  </button>
+              <label className="field" htmlFor="roster-format-select">
+                <span className="field-label">Roster file format</span>
+                <select
+                  id="roster-format-select"
+                  className="select"
+                  value={sourceKind}
+                  onChange={(e) => {
+                    setSourceKind(e.target.value as SourceKind);
+                    setError(null);
+                  }}
+                >
+                  <optgroup label="Upload a file">
+                    <option value="csv">{FILE_FORMAT_CONFIG.csv.label}</option>
+                    <option value="excel">{FILE_FORMAT_CONFIG.excel.label}</option>
+                    <option value="docx">{FILE_FORMAT_CONFIG.docx.label}</option>
+                    <option value="txt">{FILE_FORMAT_CONFIG.txt.label}</option>
+                  </optgroup>
+                  <optgroup label="Enter manually">
+                    <option value="paste">Paste a list</option>
+                    <option value="type">Type names manually</option>
+                  </optgroup>
+                </select>
+                <span className="field-hint">
+                  Pick a format to show the upload button or manual entry option below.
+                </span>
+              </label>
 
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={sourceKind === 'doc'}
-                    className={`import-choice-card ${sourceKind === 'doc' ? 'active' : ''}`}
-                    onClick={() => {
-                      setSourceKind('doc');
-                      setError(null);
-                    }}
-                  >
-                    <FileText size={20} style={{ flexShrink: 0 }} />
-                    <span className="import-choice-text">
-                      <span className="import-choice-title">Word / Text</span>
-                      <span className="import-choice-sub">.docx tables or lists, .txt</span>
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={sourceKind === 'pdf'}
-                    className={`import-choice-card ${sourceKind === 'pdf' ? 'active' : ''}`}
-                    onClick={() => {
-                      setSourceKind('pdf');
-                      setError(null);
-                    }}
-                  >
-                    <ScanText size={20} style={{ flexShrink: 0 }} />
-                    <span className="import-choice-text">
-                      <span className="import-choice-title">PDF / Scanned</span>
-                      <span className="import-choice-sub">Text PDFs &amp; local on-device OCR</span>
-                    </span>
-                  </button>
-                </div>
-
-                <div className="import-choice-column">
-                  <p className="import-choice-heading">Enter a roster</p>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={sourceKind === 'paste'}
-                    className={`import-choice-card ${sourceKind === 'paste' ? 'active' : ''}`}
-                    onClick={() => {
-                      setSourceKind('paste');
-                      setError(null);
-                    }}
-                  >
-                    <ClipboardPaste size={20} style={{ flexShrink: 0 }} />
-                    <span className="import-choice-text">
-                      <span className="import-choice-title">Paste a list</span>
-                      <span className="import-choice-sub">Paste names from chat, email, or notes</span>
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={sourceKind === 'type'}
-                    className={`import-choice-card ${sourceKind === 'type' ? 'active' : ''}`}
-                    onClick={() => {
-                      setSourceKind('type');
-                      setError(null);
-                    }}
-                  >
-                    <Keyboard size={20} style={{ flexShrink: 0 }} />
-                    <span className="import-choice-text">
-                      <span className="import-choice-title">Type names manually</span>
-                      <span className="import-choice-sub">Enter name, roll number, and ID row by row</span>
-                    </span>
-                  </button>
-                </div>
-              </div>
-
-              <div className="banner info">
+              <div className="banner info" style={{ marginBottom: 0 }}>
                 <ShieldCheck size={18} />
                 <div className="banner-body">
-                  <strong>100% private & on-device.</strong> Spreadsheets, Word documents, PDFs, and student names are processed locally inside your browser and are never uploaded.
+                  <strong>100% private & on-device.</strong> Spreadsheets, Word documents, and student names are processed locally inside your browser and are never uploaded.
                 </div>
               </div>
 
@@ -765,38 +741,13 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
                     </button>
                   </div>
                 </div>
-              ) : (
+              ) : activeFileFormat ? (
                 <>
-                  {sourceKind === 'pdf' && (
-                    <div className="setting-row" style={{ paddingTop: 0 }}>
-                      <div>
-                        <div className="field-label">Force on-device OCR on every page</div>
-                        <div className="field-hint">
-                          Normally we extract embedded text first and automatically run local OCR on scanned pages. Enable this if embedded text is garbled.
-                        </div>
-                      </div>
-                      <label className="switch">
-                        <input
-                          type="checkbox"
-                          checked={forceOcr}
-                          onChange={(e) => setForceOcr(e.target.checked)}
-                        />
-                        <span className="switch-track" />
-                        <span className="switch-thumb" />
-                      </label>
-                    </div>
-                  )}
-
                   <input
+                    id="roster-file-input"
                     ref={fileInputRef}
                     type="file"
-                    accept={
-                      sourceKind === 'spreadsheet'
-                        ? '.csv,.tsv,.xlsx,.xls,.ods,.txt,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel'
-                        : sourceKind === 'doc'
-                          ? '.docx,.txt,text/plain,application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-                          : '.pdf,application/pdf'
-                    }
+                    accept={activeFileFormat.accept}
                     className="sr-only"
                     onChange={(e) => {
                       const file = e.target.files?.[0];
@@ -805,64 +756,54 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
                     }}
                   />
 
-                  <button
-                    type="button"
-                    className="dropzone"
-                    onClick={() => fileInputRef.current?.click()}
-                    onDragOver={(e) => e.preventDefault()}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      const file = e.dataTransfer.files?.[0];
-                      if (file) void handleFileChosen(file);
-                    }}
-                  >
-                    <Upload size={32} style={{ color: 'var(--md-sys-color-primary)' }} />
-                    <strong style={{ fontSize: '1.02rem' }}>
-                      {sourceKind === 'spreadsheet'
-                        ? 'Choose a CSV, Excel (.xlsx / .xls), or ODS file'
-                        : sourceKind === 'doc'
-                          ? 'Choose a Word (.docx) or plain text (.txt) file'
-                          : 'Choose a PDF file (text-based or scanned)'}
-                    </strong>
-                    <span className="text-sm text-muted">
-                      {sourceKind === 'spreadsheet'
-                        ? 'Supports multi-sheet Excel workbooks and columns like Student Name, Roll Number, Register Number, and Student ID.'
-                        : sourceKind === 'doc'
-                          ? 'Supports Word tables (with column mapping), numbered/bulleted lists, one name per line, or "roll, name".'
-                          : 'Reads multi-page PDFs top-to-bottom on device. Scanned pages use bundled English printed-text OCR.'}
+                  <div className="upload-picker-card">
+                    <div className="upload-picker-icon" aria-hidden="true">
+                      {activeFileFormat.icon === 'spreadsheet' ? (
+                        <FileSpreadsheet size={26} />
+                      ) : (
+                        <FileText size={26} />
+                      )}
+                    </div>
+                    <strong style={{ fontSize: '1.02rem' }}>{activeFileFormat.heading}</strong>
+                    <span className="text-sm text-muted" style={{ maxWidth: 460 }}>
+                      {activeFileFormat.description}
                     </span>
-                  </button>
-
-                  {sourceKind === 'pdf' && (
-                    <p className="field-hint" style={{ margin: 0 }}>
-                      Note: Scanned PDF OCR is designed for <strong>printed text</strong>. Handwritten additions, angled scans, or low-contrast photos vary in accuracy — always verify the preview before saving. Original PDFs are not retained after import.
-                    </p>
-                  )}
+                    <label
+                      htmlFor="roster-file-input"
+                      role="button"
+                      tabIndex={0}
+                      className="btn btn-primary upload-picker-btn"
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          fileInputRef.current?.click();
+                        }
+                      }}
+                    >
+                      <Upload size={18} />
+                      {activeFileFormat.buttonLabel}
+                    </label>
+                  </div>
                 </>
-              )}
+              ) : null}
             </>
           )}
 
           {step === 'processing' && (
             <div className="card-tonal stack-md" style={{ textAlign: 'center', padding: '32px 24px' }}>
-              <ScanText size={38} style={{ margin: '0 auto', color: 'var(--md-sys-color-primary)' }} />
+              <FileSpreadsheet size={38} style={{ margin: '0 auto', color: 'var(--md-sys-color-primary)' }} />
               <div>
-                <h3 style={{ margin: '0 0 6px' }}>Processing PDF locally on your device</h3>
+                <h3 style={{ margin: '0 0 6px' }}>Reading roster file locally on your device</h3>
                 <p className="text-muted" style={{ margin: 0 }}>
-                  {progress?.message ?? 'Preparing local PDF engine…'}
+                  {progress?.message ?? 'Reading roster file…'}
                 </p>
               </div>
               <div className="progress-track" style={{ maxWidth: 420, margin: '0 auto' }}>
                 <div
                   className="progress-fill"
-                  style={{ width: `${Math.max(4, progress?.percent ?? 5)}%` }}
+                  style={{ width: `${Math.max(4, progress?.percent ?? 35)}%` }}
                 />
               </div>
-              <p className="text-sm text-muted" style={{ margin: 0 }}>
-                {progress?.totalPages
-                  ? `Page ${progress.currentPage} of ${progress.totalPages} (${progress.percent}%)`
-                  : 'Initializing…'}
-              </p>
               <div>
                 <button
                   type="button"
@@ -988,12 +929,6 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
                 <span className="chip present">
                   <CheckCircle2 size={14} /> {counts.included} ready to save
                 </span>
-                {typeof statsMeta.pagesProcessed === 'number' && (
-                  <span className="chip info">
-                    {statsMeta.pagesProcessed} page{statsMeta.pagesProcessed === 1 ? '' : 's'} processed
-                    {statsMeta.pagesOcred ? ` (${statsMeta.pagesOcred} OCR)` : ' (embedded text)'}
-                  </span>
-                )}
                 {statsMeta.blankRowsRemoved > 0 && (
                   <span className="chip">{statsMeta.blankRowsRemoved} blank rows removed</span>
                 )}
@@ -1046,8 +981,8 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
                 </div>
               </div>
 
-              <div className="table-wrap" style={{ maxHeight: 380, overflowY: 'auto' }}>
-                <table className="data-table">
+              <div className="import-preview-table-wrap">
+                <table className="data-table import-preview-table">
                   <thead>
                     <tr>
                       <th>Keep</th>
@@ -1060,7 +995,7 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
                   </thead>
                   <tbody>
                     {visibleRows.length === 0 ? (
-                      <tr>
+                      <tr className="import-empty-row">
                         <td colSpan={6} style={{ textAlign: 'center', padding: 24 }}>
                           No rows match this filter.
                         </td>
@@ -1075,48 +1010,65 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
                             : row.flaggedReasons.length > 0
                               ? 'row-flagged'
                               : '';
+                        const hasMeta =
+                          Boolean(row.sourcePage) ||
+                          (typeof row.confidence === 'number' && row.confidence > 0) ||
+                          Boolean(row.duplicateType) ||
+                          row.flaggedReasons.length > 0;
 
                         return (
                           <tr key={row.tempId} className={rowClass}>
-                            <td>
-                              <input
-                                type="checkbox"
-                                checked={!row.excluded}
-                                aria-label={`Include ${row.name || 'row'}`}
-                                onChange={(e) => updateRow(row.tempId, { excluded: !e.target.checked })}
-                              />
+                            <td className="col-keep">
+                              <label className="import-keep-label">
+                                <input
+                                  type="checkbox"
+                                  checked={!row.excluded}
+                                  aria-label={`Include ${row.name || 'row'}`}
+                                  onChange={(e) => updateRow(row.tempId, { excluded: !e.target.checked })}
+                                />
+                                <span className="import-mobile-only">#{actualIdx + 1} Keep</span>
+                              </label>
                             </td>
-                            <td style={{ minWidth: 190 }}>
+                            <td className="col-name">
+                              <span className="import-mobile-field-label">Student Name</span>
                               <input
                                 type="text"
                                 className="input"
-                                style={{ minHeight: 36, padding: '6px 10px' }}
+                                style={{ minHeight: 40, padding: '6px 10px' }}
                                 value={row.name}
                                 placeholder="Student name"
+                                aria-label={`Student ${actualIdx + 1} name`}
                                 onChange={(e) => updateRow(row.tempId, { name: e.target.value })}
                               />
+                              {row.name.trim().length > 24 && (
+                                <span className="import-full-name-wrap">{row.name}</span>
+                              )}
                             </td>
-                            <td style={{ minWidth: 92 }}>
+                            <td className="col-roll">
+                              <span className="import-mobile-field-label">Roll No.</span>
                               <input
                                 type="text"
                                 className="input"
-                                style={{ minHeight: 36, padding: '6px 10px' }}
+                                style={{ minHeight: 40, padding: '6px 10px' }}
                                 value={row.rollNumber}
                                 placeholder="Roll"
+                                aria-label={`Student ${actualIdx + 1} roll number`}
                                 onChange={(e) => updateRow(row.tempId, { rollNumber: e.target.value })}
                               />
                             </td>
-                            <td style={{ minWidth: 115 }}>
+                            <td className="col-id">
+                              <span className="import-mobile-field-label">Student ID</span>
                               <input
                                 type="text"
                                 className="input"
-                                style={{ minHeight: 36, padding: '6px 10px' }}
+                                style={{ minHeight: 40, padding: '6px 10px' }}
                                 value={row.studentId}
                                 placeholder="ID"
+                                aria-label={`Student ${actualIdx + 1} ID`}
                                 onChange={(e) => updateRow(row.tempId, { studentId: e.target.value })}
                               />
                             </td>
-                            <td style={{ minWidth: 165 }}>
+                            <td className={`col-notes${hasMeta ? '' : ' col-notes-empty'}`}>
                               <div className="stack-sm" style={{ gap: 4 }}>
                                 <div className="flex-row flex-wrap" style={{ gap: 4 }}>
                                   {row.sourcePage && (
@@ -1160,8 +1112,8 @@ export const ImportWizardModal: React.FC<ImportWizardModalProps> = ({
                                 ))}
                               </div>
                             </td>
-                            <td style={{ whiteSpace: 'nowrap' }}>
-                              <div className="flex-row" style={{ gap: 2 }}>
+                            <td className="col-actions">
+                              <div className="flex-row flex-wrap" style={{ gap: 2 }}>
                                 <button
                                   type="button"
                                   className="icon-btn"

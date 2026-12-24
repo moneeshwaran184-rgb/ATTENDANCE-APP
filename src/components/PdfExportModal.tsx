@@ -4,6 +4,7 @@ import type { AttendanceSession } from '../types';
 import { buildAbsenteePdfFilename, downloadAbsenteePdf } from '../lib/pdfExport';
 import { getSessionStats } from '../lib/attendance';
 import { formatReadableDate, formatReadableTime, getLocalDateStr, getLocalTimeStr } from '../lib/id';
+import { useBackHandler } from '../lib/backNavigation';
 
 interface PdfExportModalProps {
   open: boolean;
@@ -32,6 +33,13 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
     subject || 'Attendance',
     dateStr || session.dateStr,
   );
+
+  useBackHandler(open, () => {
+    if (!downloading) {
+      onClose();
+    }
+    return true;
+  });
 
   if (!open) return null;
 

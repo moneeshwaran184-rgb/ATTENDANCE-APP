@@ -668,7 +668,9 @@ export function parseOcrLinesToRows(
       reasons.unshift('Likely heading / footer / column label');
     }
 
-    if (entry.confidence > 0 && entry.confidence < 75) {
+    if (entry.confidence <= 0) {
+      reasons.push('Unreadable or unverified OCR line (0% confidence)');
+    } else if (entry.confidence < 75) {
       reasons.push(`Low OCR confidence (${Math.round(entry.confidence)}%)`);
     }
 

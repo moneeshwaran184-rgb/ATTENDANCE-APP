@@ -62,6 +62,104 @@ export function groupPdfTextItemsIntoLines(
   });
 }
 
+/**
+ * Compute a safe render scale for scanned PDF pages so temporary canvas memory stays
+ * bounded even on tall pages and low-RAM Android phones.
+ */
+export function computeOcrRenderScale(
+  baseWidth: number,
+  baseHeight: number,
+  lowMemory = false,
+): number {
+  const safeW = Math.max(baseWidth, 1);
+  const safeH = Math.max(baseHeight, 1);
+  const maxWidth = lowMemory ? 1200 : 1450;
+  const maxHeight = lowMemory ? 1700 : 2000;
+  const maxPixels = lowMemory ? 1_800_000 : 2_400_000;
+
+  const targetScale = Math.min(2.0, Math.max(1.25, maxWidth / Math.max(safeW, 600)));
+  const widthBound = maxWidth / safeW;
+  const heightBound = maxHeight / safeH;
+  const pixelBound = Math.sqrt(maxPixels / (safeW * safeH));
+
+  return Math.max(0.5, Math.min(targetScale, widthBound, heightBound, pixelBound));
+}
+
+/**
+ * Extract line text and real per-line confidence (0-100) from Tesseract.js v6 results.
+ * In Tesseract.js v6, per-line confidence lives inside `data.blocks[].paragraphs[].lines[]`
+ * when `{ blocks: true }` is requested.
+ */
+export function extractOcrLinesFromResult(
+  data: {
+    text?: string | null;
+    confidence?: number | null;
+    lines?: Array<{ text?: string; confidence?: number }>;
+    blocks?: Array<{
+      paragraphs?: Array<{
+        lines?: Array<{ text?: string; confidence?: number }>;
+      }>;
+    }> | null;
+  },
+  pageNumber: number,
+): Array<{ text: string; confidence: number; pageNumber: number }> {
+  const pageConfidence = typeof data.confidence === 'number' ? data.confidence : 0;
+  const results: Array<{ text: string; confidence: number; pageNumber: number }> = [];
+
+  if (Array.isArray(data.blocks) && data.blocks.length > 0) {
+    for (const block of data.blocks) {
+      for (const para of block.paragraphs ?? []) {
+        for (const line of para.lines ?? []) {
+          const text = (line.text ?? '').replace(/\r?\n/g, ' ').trim();
+          if (!text) continue;
+          results.push({
+            text,
+            confidence: typeof line.confidence === 'number' ? line.confidence : pageConfidence,
+            pageNumber,
+          });
+        }
+      }
+    }
+    if (results.length > 0) return results;
+  }
+
+  if (Array.isArray(data.lines) && data.lines.length > 0) {
+    for (const line of data.lines) {
+      const text = (line.text ?? '').replace(/\r?\n/g, ' ').trim();
+      if (!text) continue;
+      results.push({
+        text,
+        confidence: typeof line.confidence === 'number' ? line.confidence : pageConfidence,
+        pageNumber,
+      });
+    }
+    if (results.length > 0) return results;
+  }
+
+  if (data.text) {
+    for (const raw of data.text.split(/\r?\n/)) {
+      const text = raw.trim();
+      if (!text) continue;
+      results.push({
+        text,
+        confidence: pageConfidence,
+        pageNumber,
+      });
+    }
+  }
+
+  return results;
+}
+
+function isLowMemoryDevice(): boolean {
+  try {
+    const dm = (navigator as { deviceMemory?: number }).deviceMemory;
+    return typeof dm === 'number' && dm > 0 && dm <= 3;
+  } catch {
+    return false;
+  }
+}
+
 function throwIfAborted(signal?: AbortSignal) {
   if (signal?.aborted) {
     const err = new Error('Import canceled by user.');
@@ -72,9 +170,9 @@ function throwIfAborted(signal?: AbortSignal) {
 
 /**
  * Process a PDF strictly on-device:
- * 1. Extract embedded text using local PDF.js worker.
- * 2. For pages without usable text (or when forceOcr is true), render to an in-memory canvas
- *    and run local Tesseract.js OCR using bundled worker/WASM/traineddata from /tesseract/.
+ * 1. Extract embedded text using local PDF.js worker (Unicode-aware).
+ * 2. For pages without usable text (or when forceOcr is true), render one page at a time to a
+ *    memory-bounded canvas and run local Tesseract.js OCR using bundled /tesseract/ files.
  * 3. Immediately release canvas buffers after each page — nothing is saved or uploaded.
  */
 export async function processPdfLocally(
@@ -104,7 +202,7 @@ export async function processPdfLocally(
 
   const pdfjs = await import('pdfjs-dist');
   // Point strictly to the locally bundled worker — zero CDN calls
-  pdfjs.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
+  pdfjs.GlobalWorkerOptions.workerSrc = `${window.location.origin}/pdf.worker.min.mjs`;
 
   const arrayBuffer = await file.arrayBuffer();
   throwIfAborted(options.signal);
@@ -128,6 +226,7 @@ export async function processPdfLocally(
   const totalPages = pdfDoc.numPages;
   const warnings: string[] = [];
   if (totalPages === 0) {
+    await pdfDoc.destroy().catch(() => {});
     throw new Error('This PDF has no pages.');
   }
 
@@ -136,133 +235,159 @@ export async function processPdfLocally(
   let headingsDetected = 0;
   let pagesWithEmbeddedText = 0;
   let pagesOcred = 0;
+  const lowMemory = isLowMemoryDevice();
 
   let ocrWorker: import('tesseract.js').Worker | null = null;
+  let activePageNum = 1;
+  const handleAbort = () => {
+    if (ocrWorker) {
+      const workerToStop = ocrWorker;
+      ocrWorker = null;
+      void workerToStop.terminate().catch(() => {});
+    }
+  };
+  options.signal?.addEventListener('abort', handleAbort, { once: true });
 
   try {
     for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+      activePageNum = pageNum;
       throwIfAborted(options.signal);
       const page = await pdfDoc.getPage(pageNum);
+      let canvas: HTMLCanvasElement | null = null;
+      let ctx: CanvasRenderingContext2D | null = null;
 
-      let embeddedLines: string[] = [];
-      if (!options.forceOcr) {
-        options.onProgress?.({
-          stage: 'extracting_text',
-          message: `Checking embedded text on page ${pageNum} of ${totalPages}…`,
-          currentPage: pageNum,
-          totalPages,
-          percent: Math.round(((pageNum - 0.8) / totalPages) * 100),
-        });
-        const textContent = await page.getTextContent();
-        embeddedLines = groupPdfTextItemsIntoLines(
-          textContent.items as Array<{ str?: string; transform?: number[]; hasEOL?: boolean }>,
-        );
-      }
-
-      const usableText = embeddedLines.join(' ').replace(/[^A-Za-z]/g, '').length >= 10;
-
-      if (!options.forceOcr && usableText) {
-        pagesWithEmbeddedText++;
-        const parsed = parsePlainTextRoster(embeddedLines.join('\n'), {
-          includeDetectedHeadings: false,
-          sourcePage: pageNum,
-        });
-        allRows.push(...parsed.rows);
-        blankRowsRemoved += parsed.blankRowsRemoved;
-        headingsDetected += parsed.headingsDetected;
-      } else {
-        // Render page to temporary in-memory canvas and run 100% local OCR
-        options.onProgress?.({
-          stage: 'rendering',
-          message: `Rendering scanned page ${pageNum} of ${totalPages} locally…`,
-          currentPage: pageNum,
-          totalPages,
-          percent: Math.round(((pageNum - 0.6) / totalPages) * 100),
-        });
-
-        const baseViewport = page.getViewport({ scale: 1 });
-        // Target ~1450px width (max 2.0x) to reduce temporary canvas RAM on budget Android phones
-        // while keeping printed text crisp for LSTM OCR
-        const scale = Math.min(2.0, Math.max(1.25, 1450 / Math.max(baseViewport.width, 600)));
-        const viewport = page.getViewport({ scale });
-
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.round(viewport.width);
-        canvas.height = Math.round(viewport.height);
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) {
-          throw new Error('Could not initialize local canvas rendering for OCR.');
-        }
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-        await page.render({ canvasContext: ctx, viewport }).promise;
-        throwIfAborted(options.signal);
-
-        // Simple light grayscale contrast boost for low-contrast phone scans
-        preprocessCanvasForOcr(ctx, canvas.width, canvas.height);
-
-        if (!ocrWorker) {
+      try {
+        let embeddedLines: string[] = [];
+        if (!options.forceOcr) {
           options.onProgress?.({
-            stage: 'ocr',
-            message: 'Loading local on-device OCR engine (first page only)…',
+            stage: 'extracting_text',
+            message: `Checking embedded text on page ${pageNum} of ${totalPages}…`,
             currentPage: pageNum,
             totalPages,
-            percent: Math.round(((pageNum - 0.45) / totalPages) * 100),
+            percent: Math.round(((pageNum - 0.85) / totalPages) * 100),
           });
-          ocrWorker = await createLocalOcrWorker();
+          const textContent = await page.getTextContent();
+          embeddedLines = groupPdfTextItemsIntoLines(
+            textContent.items as Array<{ str?: string; transform?: number[]; hasEOL?: boolean }>,
+          );
         }
 
-        options.onProgress?.({
-          stage: 'ocr',
-          message: `Reading text from scanned page ${pageNum} of ${totalPages} on-device…`,
-          currentPage: pageNum,
-          totalPages,
-          percent: Math.round(((pageNum - 0.25) / totalPages) * 100),
-        });
+        // Preserve Unicode scripts on embedded-text PDFs instead of misclassifying non-Latin text as scanned
+        const usableText = embeddedLines.join(' ').replace(/[^\p{L}]/gu, '').length >= 10;
 
-        const { data } = await ocrWorker.recognize(canvas);
-        throwIfAborted(options.signal);
+        if (!options.forceOcr && usableText) {
+          pagesWithEmbeddedText++;
+          const parsed = parsePlainTextRoster(embeddedLines.join('\n'), {
+            includeDetectedHeadings: false,
+            sourcePage: pageNum,
+          });
+          allRows.push(...parsed.rows);
+          blankRowsRemoved += parsed.blankRowsRemoved;
+          headingsDetected += parsed.headingsDetected;
+        } else {
+          options.onProgress?.({
+            stage: 'rendering',
+            message: `Rendering scanned page ${pageNum} of ${totalPages} locally…`,
+            currentPage: pageNum,
+            totalPages,
+            percent: Math.round(((pageNum - 0.65) / totalPages) * 100),
+          });
 
-        pagesOcred++;
+          const baseViewport = page.getViewport({ scale: 1 });
+          const scale = computeOcrRenderScale(baseViewport.width, baseViewport.height, lowMemory);
+          const viewport = page.getViewport({ scale });
 
-        // Immediately release temporary page image buffer
-        canvas.width = 0;
-        canvas.height = 0;
-
-        const ocrLines: Array<{ text: string; confidence: number; pageNumber: number }> = [];
-        const rawLines = (data as unknown as { lines?: Array<{ text: string; confidence: number }> }).lines;
-        if (Array.isArray(rawLines) && rawLines.length > 0) {
-          for (const line of rawLines) {
-            ocrLines.push({
-              text: line.text ?? '',
-              confidence: typeof line.confidence === 'number' ? line.confidence : data.confidence ?? 0,
-              pageNumber: pageNum,
-            });
+          canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(viewport.width));
+          canvas.height = Math.max(1, Math.round(viewport.height));
+          ctx = canvas.getContext('2d', { willReadFrequently: true });
+          if (!ctx) {
+            throw new Error('Could not initialize local canvas rendering for OCR.');
           }
-        } else if (data.text) {
-          for (const text of data.text.split(/\r?\n/)) {
-            ocrLines.push({
-              text,
-              confidence: data.confidence ?? 0,
-              pageNumber: pageNum,
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+          await page.render({ canvasContext: ctx, viewport }).promise;
+          throwIfAborted(options.signal);
+
+          // Gentle grayscale contrast enhancement for low-contrast phone scans
+          preprocessCanvasForOcr(ctx, canvas.width, canvas.height);
+
+          if (!ocrWorker) {
+            options.onProgress?.({
+              stage: 'ocr',
+              message: 'Loading local on-device OCR engine (first page only)…',
+              currentPage: pageNum,
+              totalPages,
+              percent: Math.round(((pageNum - 0.5) / totalPages) * 100),
             });
+            ocrWorker = await createLocalOcrWorker((status, progress) => {
+              if (options.signal?.aborted) return;
+              if (status === 'recognizing text') {
+                const pageBase = (activePageNum - 0.4) / totalPages;
+                const pageSpan = 0.35 / totalPages;
+                options.onProgress?.({
+                  stage: 'ocr',
+                  message: `Reading text from scanned page ${activePageNum} of ${totalPages} on-device…`,
+                  currentPage: activePageNum,
+                  totalPages,
+                  percent: Math.min(99, Math.round((pageBase + progress * pageSpan) * 100)),
+                });
+              }
+            });
+            throwIfAborted(options.signal);
           }
+
+          options.onProgress?.({
+            stage: 'ocr',
+            message: `Reading text from scanned page ${pageNum} of ${totalPages} on-device…`,
+            currentPage: pageNum,
+            totalPages,
+            percent: Math.round(((pageNum - 0.4) / totalPages) * 100),
+          });
+
+          const { data } = await ocrWorker.recognize(
+            canvas,
+            { rotateAuto: true },
+            { text: true, blocks: true },
+          );
+          throwIfAborted(options.signal);
+
+          pagesOcred++;
+
+          const ocrLines = extractOcrLinesFromResult(data, pageNum);
+          const parsed = parseOcrLinesToRows(ocrLines);
+          allRows.push(...parsed.rows);
+          blankRowsRemoved += parsed.blankRowsRemoved;
+          headingsDetected += parsed.headingsDetected;
         }
-
-        const parsed = parseOcrLinesToRows(ocrLines);
-        allRows.push(...parsed.rows);
-        blankRowsRemoved += parsed.blankRowsRemoved;
-        headingsDetected += parsed.headingsDetected;
+      } finally {
+        if (canvas && ctx) {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+        if (canvas) {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+        page.cleanup();
       }
 
-      page.cleanup();
       // Yield to main thread between pages so progress updates and Cancel stay responsive on slow CPUs
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
+  } catch (err) {
+    if (options.signal?.aborted) {
+      const abortErr = new Error('Import canceled by user.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+    throw err;
   } finally {
+    options.signal?.removeEventListener('abort', handleAbort);
     if (ocrWorker) {
-      await ocrWorker.terminate().catch(() => {});
+      const workerToStop = ocrWorker;
+      ocrWorker = null;
+      await workerToStop.terminate().catch(() => {});
     }
     await pdfDoc.destroy().catch(() => {});
   }
@@ -277,7 +402,7 @@ export async function processPdfLocally(
 
   if (pagesOcred > 0) {
     warnings.push(
-      'Printed-text OCR was used on scanned pages. Handwritten names and skewed scans may need manual correction before saving.',
+      'Offline printed-text OCR (bundled English model) was used on scanned pages. Verify all extracted names, roll numbers, and any low-confidence or non-English entries before saving.',
     );
   }
 
@@ -318,7 +443,9 @@ function preprocessCanvasForOcr(ctx: CanvasRenderingContext2D, width: number, he
  * Create a Tesseract.js worker configured strictly to use bundled local files under /tesseract/.
  * Never contacts remote CDNs.
  */
-async function createLocalOcrWorker(): Promise<import('tesseract.js').Worker> {
+async function createLocalOcrWorker(
+  onLog?: (status: string, progress: number) => void,
+): Promise<import('tesseract.js').Worker> {
   const { createWorker } = await import('tesseract.js');
   const origin = window.location.origin;
   // Android aapt2 strips ".gz" and stores eng.traineddata uncompressed in APK assets,
@@ -331,8 +458,15 @@ async function createLocalOcrWorker(): Promise<import('tesseract.js').Worker> {
       corePath: `${origin}/tesseract/core`,
       langPath: `${origin}/tesseract/lang-data`,
       gzip: useGzip,
+      // Language data is already bundled locally; skip duplicating ~23 MB inside IndexedDB
+      cacheMethod: 'none',
       workerBlobURL: false,
-      logger: () => {},
+      errorHandler: () => {},
+      logger: (msg) => {
+        if (onLog && typeof msg?.status === 'string') {
+          onLog(msg.status, typeof msg.progress === 'number' ? msg.progress : 0);
+        }
+      },
     });
     return worker;
   } catch (err) {

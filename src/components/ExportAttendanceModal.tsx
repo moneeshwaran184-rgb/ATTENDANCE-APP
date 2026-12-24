@@ -18,6 +18,7 @@ import {
 } from '../lib/sessionExport';
 import { getSessionStats } from '../lib/attendance';
 import { formatReadableDate, formatReadableTime, getLocalDateStr, getLocalTimeStr } from '../lib/id';
+import { useBackHandler } from '../lib/backNavigation';
 
 interface ExportAttendanceModalProps {
   open: boolean;
@@ -78,6 +79,13 @@ export const ExportAttendanceModal: React.FC<ExportAttendanceModalProps> = ({
     () => (format === 'txt' ? buildPlainTextSummary(session, effectiveMeta) : ''),
     [format, session, effectiveMeta],
   );
+
+  useBackHandler(open, () => {
+    if (!exporting) {
+      onClose();
+    }
+    return true;
+  });
 
   if (!open) return null;
 

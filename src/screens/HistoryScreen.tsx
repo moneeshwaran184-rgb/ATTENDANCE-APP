@@ -1,13 +1,24 @@
 import React, { useMemo, useState } from 'react';
-import { Calendar, Download, History, Search, Trash2 } from 'lucide-react';
+import { BookOpen, Calendar, Download, History, Search, Trash2 } from 'lucide-react';
 import type { AttendanceSession, ClassGroup } from '../types';
 import { formatReadableDate, formatReadableTime } from '../lib/id';
-import { getSessionStats } from '../lib/attendance';
+import {
+  UNASSIGNED_SUBJECT_ID,
+  countUnassignedConfirmedSessions,
+  getClassSubjects,
+  getSessionStats,
+  normalizeSubjectKey,
+  sessionMatchesSubject,
+} from '../lib/attendance';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 
 interface HistoryScreenProps {
   classes: ClassGroup[];
   sessions: AttendanceSession[];
+  classFilter: string;
+  subjectFilter: string;
+  onChangeClassFilter: (classId: string) => void;
+  onChangeSubjectFilter: (subjectId: string) => void;
   onOpenSession: (sessionId: string) => void;
   onDeleteSession: (sessionId: string) => Promise<void>;
   onExportBackup: () => Promise<void>;
@@ -16,11 +27,14 @@ interface HistoryScreenProps {
 export const HistoryScreen: React.FC<HistoryScreenProps> = ({
   classes,
   sessions,
+  classFilter,
+  subjectFilter,
+  onChangeClassFilter,
+  onChangeSubjectFilter,
   onOpenSession,
   onDeleteSession,
   onExportBackup,
 }) => {
-  const [classFilter, setClassFilter] = useState('all');
   const [dateFilter, setDateFilter] = useState('');
   const [query, setQuery] = useState('');
   const [pendingDelete, setPendingDelete] = useState<AttendanceSession | null>(null);
@@ -32,10 +46,68 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
     [sessions],
   );
 
+  const selectedClass = useMemo(
+    () => (classFilter !== 'all' ? classes.find((c) => c.id === classFilter) ?? null : null),
+    [classes, classFilter],
+  );
+
+  const classSubjects = useMemo(
+    () => (selectedClass ? getClassSubjects(selectedClass, sessions) : []),
+    [selectedClass, sessions],
+  );
+
+  const allSubjectOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of classes) {
+      for (const sub of c.subjects ?? []) {
+        const key = normalizeSubjectKey(sub.name);
+        if (key && !map.has(key)) map.set(key, sub.name.trim());
+      }
+    }
+    for (const s of confirmedSessions) {
+      const key = normalizeSubjectKey(s.subject);
+      if (key && !map.has(key)) map.set(key, s.subject.trim());
+    }
+    return Array.from(map.entries()).map(([key, name]) => ({
+      value: `name:${key}`,
+      label: name,
+    }));
+  }, [classes, confirmedSessions]);
+
+  const hasUnassignedSessions = useMemo(() => {
+    if (selectedClass) {
+      return countUnassignedConfirmedSessions(sessions, selectedClass.id) > 0;
+    }
+    return confirmedSessions.some((s) => !s.subjectId && !s.subject.trim());
+  }, [selectedClass, sessions, confirmedSessions]);
+
+  const activeSubjectLabel = useMemo(() => {
+    if (subjectFilter === 'all') return null;
+    if (subjectFilter === UNASSIGNED_SUBJECT_ID) return 'Unassigned (General)';
+    if (selectedClass) {
+      return classSubjects.find((sub) => sub.id === subjectFilter)?.name ?? null;
+    }
+    if (subjectFilter.startsWith('name:')) {
+      const key = subjectFilter.slice(5);
+      return allSubjectOptions.find((opt) => opt.value === `name:${key}`)?.label ?? key;
+    }
+    return null;
+  }, [subjectFilter, selectedClass, classSubjects, allSubjectOptions]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return confirmedSessions.filter((s) => {
       if (classFilter !== 'all' && s.classId !== classFilter) return false;
+      if (subjectFilter !== 'all') {
+        if (selectedClass) {
+          if (!sessionMatchesSubject(s, subjectFilter, classSubjects)) return false;
+        } else if (subjectFilter === UNASSIGNED_SUBJECT_ID) {
+          if (s.subjectId || s.subject.trim()) return false;
+        } else if (subjectFilter.startsWith('name:')) {
+          const targetKey = subjectFilter.slice(5);
+          if (normalizeSubjectKey(s.subject) !== targetKey) return false;
+        }
+      }
       if (dateFilter && s.dateStr !== dateFilter) return false;
       if (q) {
         const hay = `${s.classNameSnapshot} ${s.subject} ${s.notes}`.toLowerCase();
@@ -43,7 +115,7 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
       }
       return true;
     });
-  }, [confirmedSessions, classFilter, dateFilter, query]);
+  }, [confirmedSessions, classFilter, subjectFilter, selectedClass, classSubjects, dateFilter, query]);
 
   const handleConfirmDelete = async () => {
     if (!pendingDelete) return;
@@ -84,7 +156,10 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
           style={{ width: 'auto', minWidth: 180 }}
           aria-label="Filter by class"
           value={classFilter}
-          onChange={(e) => setClassFilter(e.target.value)}
+          onChange={(e) => {
+            onChangeClassFilter(e.target.value);
+            onChangeSubjectFilter('all');
+          }}
         >
           <option value="all">All classes</option>
           {classes.map((c) => (
@@ -92,6 +167,30 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
               {c.name}
             </option>
           ))}
+        </select>
+
+        <select
+          className="select"
+          style={{ width: 'auto', minWidth: 175 }}
+          aria-label="Filter by subject"
+          value={subjectFilter}
+          onChange={(e) => onChangeSubjectFilter(e.target.value)}
+        >
+          <option value="all">All subjects</option>
+          {selectedClass
+            ? classSubjects.map((sub) => (
+                <option key={sub.id} value={sub.id}>
+                  {sub.name}
+                </option>
+              ))
+            : allSubjectOptions.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+          {hasUnassignedSessions && (
+            <option value={UNASSIGNED_SUBJECT_ID}>Unassigned (General)</option>
+          )}
         </select>
 
         <input
@@ -103,12 +202,13 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
           onChange={(e) => setDateFilter(e.target.value)}
         />
 
-        {(classFilter !== 'all' || dateFilter || query) && (
+        {(classFilter !== 'all' || subjectFilter !== 'all' || dateFilter || query) && (
           <button
             type="button"
             className="btn btn-sm btn-outline"
             onClick={() => {
-              setClassFilter('all');
+              onChangeClassFilter('all');
+              onChangeSubjectFilter('all');
               setDateFilter('');
               setQuery('');
             }}
@@ -118,6 +218,16 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
         )}
       </div>
 
+      {activeSubjectLabel && (
+        <div className="banner info" style={{ marginBottom: 0 }}>
+          <BookOpen size={18} />
+          <div className="banner-body">
+            Showing <strong>{activeSubjectLabel}</strong> history only
+            {selectedClass ? ` for ${selectedClass.name}` : ''}. Sessions for other subjects are hidden here.
+          </div>
+        </div>
+      )}
+
       {filtered.length === 0 ? (
         <div className="empty-state">
           <div className="empty-icon">
@@ -126,12 +236,16 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
           <h3 style={{ margin: 0 }}>
             {confirmedSessions.length === 0
               ? 'No confirmed attendance sessions yet'
-              : 'No matching sessions'}
+              : activeSubjectLabel
+                ? `No confirmed sessions for ${activeSubjectLabel}`
+                : 'No matching sessions'}
           </h3>
           <p className="text-muted" style={{ margin: 0, maxWidth: 420 }}>
             {confirmedSessions.length === 0
               ? 'Completed and confirmed attendance sessions will appear here with frozen roster snapshots.'
-              : 'Try clearing your class or date filters.'}
+              : activeSubjectLabel
+                ? 'Take attendance under this subject to see its history here, or clear filters to view other subjects.'
+                : 'Try clearing your class, subject, or date filters.'}
           </p>
         </div>
       ) : (

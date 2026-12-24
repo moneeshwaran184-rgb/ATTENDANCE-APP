@@ -45,7 +45,7 @@ copyFile(pdfWorkerSrc, path.join(publicDir, 'pdf.worker.min.mjs'));
 const tesseractWorkerSrc = path.join(rootDir, 'node_modules', 'tesseract.js', 'dist', 'worker.min.js');
 copyFile(tesseractWorkerSrc, path.join(publicDir, 'tesseract', 'worker.min.js'));
 
-// 3. Tesseract.js WASM core files (LSTM + SIMD-LSTM .js/.wasm only; drop unused base64 .wasm.js duplicates to save ~7.5 MB)
+// 3. Tesseract.js WASM core files (self-contained .wasm.js LSTM + SIMD-LSTM matching tesseract.js v6 getCore.js)
 const coreDir = path.join(rootDir, 'node_modules', 'tesseract.js-core');
 if (fs.existsSync(coreDir)) {
   const destCoreDir = path.join(publicDir, 'tesseract', 'core');
@@ -54,10 +54,8 @@ if (fs.existsSync(coreDir)) {
   }
   ensureDir(destCoreDir);
   const wantedCores = new Set([
-    'tesseract-core-lstm.js',
-    'tesseract-core-lstm.wasm',
-    'tesseract-core-simd-lstm.js',
-    'tesseract-core-simd-lstm.wasm',
+    'tesseract-core-lstm.wasm.js',
+    'tesseract-core-simd-lstm.wasm.js',
   ]);
   for (const file of fs.readdirSync(coreDir)) {
     if (wantedCores.has(file)) {

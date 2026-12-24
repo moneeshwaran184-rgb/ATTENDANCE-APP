@@ -1,6 +1,7 @@
 import React from 'react';
 import { ArrowRight, Plus, Users, X } from 'lucide-react';
 import type { ClassGroup, Student } from '../types';
+import { useBackHandler } from '../lib/backNavigation';
 
 interface ClassChooserModalProps {
   open: boolean;
@@ -21,6 +22,11 @@ export const ClassChooserModal: React.FC<ClassChooserModalProps> = ({
   onOpenRoster,
   onCreateImportClass,
 }) => {
+  useBackHandler(open, () => {
+    onClose();
+    return true;
+  });
+
   if (!open) return null;
 
   const activeClasses = classes.filter((c) => !c.archived);

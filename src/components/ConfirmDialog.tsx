@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
 import { X } from 'lucide-react';
+import { useBackHandler } from '../lib/backNavigation';
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -34,6 +35,11 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
+
+  useBackHandler(open, () => {
+    onClose();
+    return true;
+  });
 
   if (!open) return null;
 

@@ -3,12 +3,14 @@ import {
   AlertTriangle,
   Download,
   HardDrive,
+  RefreshCw,
   ShieldCheck,
   Smartphone,
   Trash2,
   Upload,
 } from 'lucide-react';
 import type { AppSettings, BackupPayload, ThemeMode } from '../types';
+import type { InstalledAppVersion, UpdateCheckResult } from '../lib/appUpdate';
 import {
   estimateStorageQuota,
   exportBackupPayload,
@@ -21,6 +23,8 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 interface SettingsScreenProps {
   settings: AppSettings;
   storageRefreshKey: number;
+  installedVersion?: InstalledAppVersion;
+  onCheckForUpdate?: () => Promise<UpdateCheckResult>;
   onUpdateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   onRestoreBackup: (payload: BackupPayload, mode: 'merge' | 'replace') => Promise<void>;
   onClearAll: () => Promise<void>;
@@ -30,11 +34,15 @@ interface SettingsScreenProps {
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   settings,
   storageRefreshKey,
+  installedVersion,
+  onCheckForUpdate,
   onUpdateSettings,
   onRestoreBackup,
   onClearAll,
   onNotify,
 }) => {
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [quota, setQuota] = useState<{
     usageBytes: number | null;
     quotaBytes: number | null;
@@ -268,6 +276,56 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           </li>
         </ul>
       </section>
+
+      {/* App updates */}
+      {onCheckForUpdate && installedVersion && (
+        <section className="card stack-sm">
+          <div className="flex-between flex-wrap" style={{ gap: 12 }}>
+            <div>
+              <h3 className="section-title" style={{ margin: '0 0 2px' }}>
+                <RefreshCw size={18} />
+                App updates
+              </h3>
+              <p className="text-sm text-muted" style={{ margin: 0 }}>
+                Installed version: <strong>v{installedVersion.versionName}</strong> (code {installedVersion.versionCode})
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={checkingUpdate}
+              onClick={() => {
+                setCheckingUpdate(true);
+                void onCheckForUpdate()
+                  .then((res) => setUpdateResult(res))
+                  .finally(() => setCheckingUpdate(false));
+              }}
+            >
+              <RefreshCw size={16} />
+              {checkingUpdate
+                ? 'Checking…'
+                : updateResult?.status === 'error'
+                  ? 'Retry'
+                  : 'Check for updates'}
+            </button>
+          </div>
+          {updateResult && updateResult.status === 'up_to_date' && (
+            <p className="text-sm text-muted" style={{ margin: 0 }}>
+              You are already on the latest published version.
+            </p>
+          )}
+          {updateResult && updateResult.status === 'disabled' && (
+            <p className="text-sm text-muted" style={{ margin: 0 }}>
+              {updateResult.message}
+            </p>
+          )}
+          {updateResult && updateResult.status === 'error' && (
+            <p className="text-sm" style={{ margin: 0, color: 'var(--color-warn)' }} role="status">
+              {updateResult.message}
+            </p>
+          )}
+        </section>
+      )}
 
       {/* Reset / Danger zone */}
       <section className="card stack-md">

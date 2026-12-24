@@ -165,7 +165,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             </div>
             <h3 style={{ margin: 0, fontSize: '1.25rem' }}>No classes yet</h3>
             <p className="text-muted" style={{ margin: 0, maxWidth: 430 }}>
-              Create a class and import students from CSV, Excel (.xlsx/.xls), Word (.docx), plain text, scanned PDF (on-device OCR), or manual paste.
+              Create a class and import students from CSV, Excel (.xlsx/.xls), Word (.docx), plain text, or manual paste.
             </p>
             <div className="flex-row flex-wrap" style={{ justifyContent: 'center', marginTop: 6 }}>
               <button type="button" className="btn btn-primary" onClick={onOpenImport}>

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { AlertTriangle, Play, Trash2, X } from 'lucide-react';
 import type { AttendanceSession } from '../types';
 import { getSessionStats } from '../lib/attendance';
+import { useBackHandler } from '../lib/backNavigation';
 
 interface ActiveSessionBlockModalProps {
   open: boolean;
@@ -20,6 +21,16 @@ export const ActiveSessionBlockModal: React.FC<ActiveSessionBlockModalProps> = (
 }) => {
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const [discarding, setDiscarding] = useState(false);
+
+  useBackHandler(open && Boolean(activeSession), () => {
+    if (discarding) return true;
+    if (confirmingDiscard) {
+      setConfirmingDiscard(false);
+      return true;
+    }
+    onClose();
+    return true;
+  });
 
   if (!open || !activeSession) return null;
 

@@ -35,8 +35,10 @@
         </provider>
     </application>
 
-    <!-- Zero runtime permissions required:
-         - Loads bundled local web assets, PDF.js, and OCR offline (no INTERNET permission).
-         - Roster file selection uses Android's built-in Storage Access Framework picker.
-         - PDF/CSV/JSON exports write to app-private cache and open the Android Share/Save sheet. -->
+    <!-- Permissions:
+         - INTERNET: Used solely for the non-blocking startup update check against the website manifest.
+           All classes, rosters, attendance records, exports, and PDF OCR remain strictly local/offline.
+         - No REQUEST_INSTALL_PACKAGES permission: tapping Update opens the APK download in the phone's browser.
+         - No camera, contacts, location, microphone, or broad storage permissions requested. -->
+    <uses-permission android:name="android.permission.INTERNET" />
 </manifest>
